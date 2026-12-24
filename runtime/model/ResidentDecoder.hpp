@@ -29,6 +29,9 @@ public:
   static uint64_t packedExpertBytes(const std::filesystem::path &directory, bool externalDraft) {
     return NemoChonk::packedExpertBytes(directory, externalDraft);
   }
+  static std::optional<uint64_t> lowBitExpertBytes(const std::filesystem::path &directory) {
+    return NemoChonk::lowBitExpertBytes(directory);
+  }
   static uint64_t minimumExpertMemoryBytes() noexcept { return NemoChonk::minimumExpertMemoryBytes(); }
   static uint64_t totalExpertMemoryBytes() noexcept { return NemoChonk::totalExpertMemoryBytes(); }
   static uint64_t nonExpertBytes(uint32_t context, uint32_t lanes = 1, NemoLayout layout = {},
