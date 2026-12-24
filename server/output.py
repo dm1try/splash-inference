@@ -767,7 +767,14 @@ class OutputReader:
                 return True
             if self.streaming:
                 self._start_call(events)
-        for i, char in enumerate(self.pending):
+        # The next call's opening ends the object wherever it stands: after a quote the model left
+        # open, no brace reads as the object's last. One that a value spells as text is marked.
+        opening = self.pending.find(self.syntax.call_tag)
+        if opening >= 0:
+            body, rest = self.pending[:opening], self.pending[opening:]
+        else:
+            body, rest = hold_partial(self.pending, self.syntax.call_tag)
+        for i, char in enumerate(body):
             if self.escaped:
                 self.escaped = False
             elif char == "\\" and self.quoted:
@@ -783,9 +790,13 @@ class OutputReader:
                     self.pending = self.pending[i + 1 :]
                     self._finish_call(events)
                     return True
-        self._emit_argument(self.pending, events)
-        self.pending = ""
-        return False
+        if body:
+            self._emit_argument(body, events)
+        self.pending = rest
+        if opening < 0:
+            return False
+        self._finish_call(events)
+        return True
 
     def _read_body_prefix(self, events):
         """Arguments stream if the object is laid out as the template writes it; any other is
@@ -913,6 +924,9 @@ class OutputReader:
         ):
             self._not_a_call(events)
         elif self.state == "object":
+            text, self.pending = self.pending, ""
+            if text:
+                self._emit_argument(text, events)
             self._finish_call(events)
         elif self.state in ("opened", "invoke"):
             self._open_arguments(events)
