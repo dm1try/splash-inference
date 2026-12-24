@@ -15,6 +15,11 @@
 #define LATENT_EXPAND_TILE 32u
 #define LATENT_CONTRACT_TILE 64u
 #define LATENT_INT8_TILE 64u
+// The threads that share a column of the GGUF expert passes below 128 rows
+// (kernels/shared/latent_gguf.metal), each a part of its inputs. A threadgroup
+// is 256 threads. Fastest of 1 to 8 and 4 to 16 at 1 to 16 rows on an M5 Ultra.
+#define LATENT_GGUF_EXPAND_SPLIT 4u
+#define LATENT_GGUF_CONTRACT_SPLIT 16u
 #define WIDE_WIDTH 3072u
 
 // One W2 output channel, and its half-open range of exceptional block IDs.
