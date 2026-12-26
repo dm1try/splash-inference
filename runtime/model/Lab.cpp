@@ -92,6 +92,12 @@ void Lab::Experts::add(const Experts &other) {
 
 void Lab::begin(uint64_t id, uint32_t promptTokens) noexcept {
   if (!keeping_) return;
+  // The engine ends a request whose admission fell through before it ran a row, and begins it again later.
+  if (const auto again = std::ranges::find(kept_, id, &Request::id); again != kept_.end()) {
+    if (again->experts && again->inTotals) totals_.requests -= again->experts->requests;
+    if (again->tokens) drop(*again->tokens);
+    kept_.erase(again);
+  }
   try {
     Request request{.id = id, .promptTokens = promptTokens};
     if (mode_ != ExpertTraceMode::Off) request.experts.emplace(layers_).requests = 1;

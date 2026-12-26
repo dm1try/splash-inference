@@ -164,6 +164,21 @@ void totalsAreTheRequests() {
   require(has(b.request(2), "\"prompt_rows\":1,\"generated_rows\":1,"), "a reset took a request's own counters");
 }
 
+// An admission that falls through ends the request, which begins again later under its id.
+void aRequestThatBeginsAgainIsOne() {
+  Bench b;
+  b.mode(ExpertTraceMode::Counts);
+  b.lab.begin(1, 1);
+  b.lab.end(1);
+  b.lab.begin(1, 1);
+  b.run(1, 0, 2);
+  require(has(b.totals(), "\"requests\":1,"), "a request that began again is two in the totals");
+  b.lab.end(1);
+  const std::string kept = b.ask(LabOperation::KeptRequests);
+  require(kept.find("\"request_id\":1") == kept.rfind("\"request_id\":1"), "a request that began again is kept twice");
+  require(has(b.request(1), "\"prompt_rows\":1,\"generated_rows\":1,"), "a request that began again lost its rows");
+}
+
 // Which requests are kept does not depend on the trace: one without counters says so.
 void everyRequestIsKept() {
   Bench b;
@@ -334,6 +349,7 @@ int main() {
     rowsAreThePromptsOrTheReplys();
     replayedRowsCountOnce();
     totalsAreTheRequests();
+    aRequestThatBeginsAgainIsOne();
     everyRequestIsKept();
     refusals();
     rowsWithoutPicks();
