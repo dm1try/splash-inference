@@ -515,8 +515,9 @@ void planeProjections(MetalBackend &backend) {
   const auto x = sharedBuffer(backend, uint64_t{capacity} * inputs * 2);
   for (uint32_t i = 0; i < capacity * inputs; ++i) bits(x)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
   // Values whose sums round.
-  const auto rough = sharedBuffer(backend, uint64_t{64} * inputs * 2);
-  for (uint32_t i = 0; i < 64 * inputs; ++i)
+  constexpr uint32_t stepRows = splash::model::NemoChonk::maximumLanes * 8;
+  const auto rough = sharedBuffer(backend, uint64_t{stepRows} * inputs * 2);
+  for (uint32_t i = 0; i < stepRows * inputs; ++i)
     bits(rough)[i] = roundBfloat16(std::ldexp(float(rng() % 100003) / 50001.0f - 1.0f, int(rng() % 7) - 4));
   for (const auto &mix : mixes) {
     const uint32_t outputs = columns * uint32_t(mix.size());
@@ -571,17 +572,18 @@ void planeProjections(MetalBackend &backend) {
         }
       }
     }
-    // A row's sums are the same bits beside any number of a step's other rows, eight lanes' at most.
-    std::vector<uint32_t> tall;
-    for (uint32_t rows = 64; rows; --rows) {
-      const auto logits = sharedBuffer(backend, uint64_t{64} * outputs * 4);
+    // A row's logits are the same bits beside any number of a step's other rows, those of the most lanes too.
+    std::vector<uint32_t> tall, counts{stepRows, stepRows - 1, 257u, 256u, 129u, 128u, 127u, 97u, 65u};
+    for (uint32_t rows = 64; rows; --rows) counts.push_back(rows);
+    for (const uint32_t rows : counts) {
+      const auto logits = sharedBuffer(backend, uint64_t{text.headStorageRows(exact, rows)} * outputs * 4);
       CommandGraph graph;
       text.project(graph, exact, rough, logits, rows, true);
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       const auto *got = static_cast<const uint32_t *>(logits.contents());
       if (tall.empty()) tall.assign(got, got + size_t{rows} * outputs);
       require(std::equal(got, got + size_t{rows} * outputs, tall.begin()),
-              name + " at " + std::to_string(rows) + " rows sums unlike 64 rows");
+              name + " at " + std::to_string(rows) + " rows sums unlike " + std::to_string(stepRows));
     }
     std::cout << "plane projection " << name << " ok\n";
   }

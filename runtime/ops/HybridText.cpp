@@ -168,14 +168,14 @@ void HybridText::reservePlanes(std::span<const TextMatrix *const> matrices) {
 
 // A step's height is how many drafts its lanes verify, and a token's logits must not depend on the drafts beside it.
 // ops::Linear sums one and two rows in another order than more, and past 32 rows in other splits: a step runs its rows
-// in passes of up to 32, on the taller tile. A prompt chunk, past any step's rows, runs Linear's own plans.
-constexpr uint32_t kSameSumsFrom = GGUF_COLUMN_ROWS + 1, kStepPassRows = 32, kMaximumStepRows = 128;
+// in passes of up to 32, on the taller tile. A prompt chunk runs Linear's own plans, and so does a step of more than
+// 16 lanes' most rows, where the routed experts change their tile too; the head alone keeps the passes at any rows.
+constexpr uint32_t kSameSumsFrom = GGUF_COLUMN_ROWS + 1, kMaximumStepRows = 128;
 
 uint32_t HybridText::headStorageRows(const TextMatrix &head, uint32_t rows) const {
   if (!head.planes) return rows;
-  if (rows > kMaximumStepRows) throw std::invalid_argument("a head in planes takes a step's rows");
-  const uint32_t first = (rows - 1) / kStepPassRows * kStepPassRows;
-  return first + planeLinear_.plan(*head.planes, kStepPassRows).storageRows();
+  const uint32_t first = (rows - 1) / planePassRows * planePassRows;
+  return first + planeLinear_.plan(*head.planes, planePassRows).storageRows();
 }
 
 const QuantizedSegment &HybridText::draftHeadPlanes(const TextMatrix &head) {
@@ -192,10 +192,8 @@ const QuantizedSegment &HybridText::draftHeadPlanes(const TextMatrix &head) {
 // its first row on, whose padding rows the next part overwrites.
 void HybridText::projectPlanes(CommandGraph &graph, const Projection &p, const MetalBuffer &x, const MetalBuffer &out,
                                uint32_t rows) const {
-  const bool step = rows <= kMaximumStepRows;
-  if (!step && p.destination == FloatOutput::Float32)
-    throw std::invalid_argument("a head in planes takes a step's rows");
-  const uint32_t pass = step ? kStepPassRows : SPLASH_PREFILL_TOKEN_BUDGET;
+  const bool step = rows <= kMaximumStepRows || p.destination == FloatOutput::Float32;
+  const uint32_t pass = step ? planePassRows : SPLASH_PREFILL_TOKEN_BUDGET;
   const uint64_t inBytes = uint64_t{p.inputSize} * 2;
   const uint64_t outBytes = uint64_t{p.outputSize} * (p.destination == FloatOutput::Float32 ? 4 : 2);
   for (uint32_t first = 0; first < rows; first += pass) {

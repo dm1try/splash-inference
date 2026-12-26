@@ -142,6 +142,8 @@ public:
   void initializeConstants() const noexcept;
   // Allocates the scratch ops::Linear needs for `matrices`, those with planes, before scratchBuffers() is read.
   void reservePlanes(std::span<const TextMatrix *const> matrices);
+  // The rows a step's matrix in planes takes at once, and a head's at any rows.
+  static constexpr uint32_t planePassRows = 32;
   // The rows of storage a projection of up to `rows` rows of a head in planes reaches; `rows` for another.
   [[nodiscard]] uint32_t headStorageRows(const TextMatrix &head, uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const metal::MetalBuffer &table,

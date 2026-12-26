@@ -3023,7 +3023,10 @@ struct NemoChonk::Impl final {
                                512u, 1024u, 2048u})
         if (r <= capacity) text.project(graph, *m, text.input, text.delta.packed, r);
     }
-    for (uint32_t r = 1; r <= (weights.output.planes ? std::min(capacity, numLanes * verifyRows) : 1u); ++r)
+    // A head in planes takes more rows in passes of these.
+    const uint32_t headPasses =
+        weights.output.planes ? std::min({capacity, numLanes * verifyRows, ops::HybridText::planePassRows}) : 1u;
+    for (uint32_t r = 1; r <= headPasses; ++r)
       text.project(graph, weights.output, batchReadout, batchLogits, r, true);
     // A verify past 8 rows takes the head's FP32 tiles, the 16-row one from 9
     // rows and the 64-row one from 128, when that many verify rows fit.
