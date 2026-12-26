@@ -1,5 +1,5 @@
 """/v1/lab: what the model's lab measured, by finished request. Only a server started with SPLASH_LAB=1
-serves it; without that every path here answers 404, as an unknown one does."""
+serves it; without that every path here answers 404, as an unknown one does. docs/lab.md has the fields."""
 
 from __future__ import annotations
 

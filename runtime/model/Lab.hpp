@@ -31,7 +31,7 @@ enum class ExpertTraceMode : uint32_t { Off = 0, Counts = 1, Tokens = 2 };
 
 // What the lab knows of the model's requests: which finished last, and, while expert tracing is on, how
 // often each routed layer picked each expert and the share of the router's weight it gave. Empty until the first lab
-// request, and never a reason for a request to fail. Its answers are JSON.
+// request, and never a reason for a request to fail. Its answers are JSON (docs/lab.md).
 class Lab final {
 public:
   static constexpr size_t keptRequests = 64;

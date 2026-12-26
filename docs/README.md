@@ -16,6 +16,8 @@ These documents run from using Splash to working on it:
   residency, admission and eviction, sliding windows, the disk tier, the native
   protocol, and failures.
 - [Validate](validate.md): the checks, the release check and local benchmarks.
+- [Lab](lab.md): what the model did inside while it served, such as the experts it
+  picked, and the calls that tell.
 - [Package](package.md): the release archive and bottle, the desktop app, its
   updates and releases, and private test releases.
 - [Performance](performance.md): measurements and how they were made.
