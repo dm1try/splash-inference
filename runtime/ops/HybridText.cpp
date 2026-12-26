@@ -540,7 +540,15 @@ void HybridText::dense(CommandGraph &graph, const TextMatrix &up, const TextMatr
   project(graph, down, expanded_, update, rows);
 }
 
+void HybridText::bindRoutes(MetalBuffer routes, MetalBuffer weights) {
+  requireBytes(routes, routes_.sizeBytes(), "bound routes");
+  requireBytes(weights, scales_.sizeBytes(), "bound route weights");
+  boundRoutes_ = std::move(routes);
+  boundRouteWeights_ = std::move(weights);
+}
+
 void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
+  const MetalBuffer &routes = routesBuffer(), &routeWeights = routeWeightsBuffer();
   requireBytes(w.norm, LATENT_WIDTH * 2, "expert norm");
   requireBytes(w.bias, LATENT_EXPERTS * 4, "router bias");
   if (w.gateDown.values && rows <= 8 && w.gateDown.inputs % 8 == 0) {
@@ -560,14 +568,14 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
   const uint32_t expandFew = LATENT_HIDDEN / 16u * (w.expand.isGguf() ? LATENT_GGUF_EXPAND_SPLIT : 16u) / 16u;
   const uint32_t contractFew = LATENT_WIDTH / 16u * (w.contract.isGguf() ? LATENT_GGUF_CONTRACT_SPLIT : 16u) / 16u;
   if (!affine && rows >= 2 && rows <= 16) {
-    graph.add("latent_routes_group", {logits_, w.bias, routes_, scales_, grouped_, tileDescs_},
+    graph.add("latent_routes_group", {logits_, w.bias, routes, routeWeights, grouped_, tileDescs_},
               GroupParams{rows, 4u, expandFew, contractFew}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     return;
   }
-  graph.add("latent_routes", {logits_, w.bias, routes_, scales_}, {rows, 1, 1}, {32, 1, 1});
+  graph.add("latent_routes", {logits_, w.bias, routes, routeWeights}, {rows, 1, 1}, {32, 1, 1});
   const uint32_t count = rows * LATENT_ROUTES;
   if (rows >= kGgufBatchRows && w.expand.isGguf()) {
-    graph.add("latent_group", {routes_, grouped_, tileDescs_},
+    graph.add("latent_group", {routes, grouped_, tileDescs_},
               GroupParams{count, kGgufBatchTileRows, LATENT_HIDDEN / 64u, LATENT_WIDTH / 64u}, {1, 1, 1},
               {LATENT_EXPERTS, 1, 1});
   } else if (rows >= 128) {
@@ -576,12 +584,12 @@ void HybridText::routedPrepare(CommandGraph &graph, const LatentWeights &w, uint
                              LATENT_WIDTH / LATENT_CONTRACT_TILE};
     if (int8 && int8->corrections) {
       // Retain each expert's grouped row range in the dead router logits.
-      graph.add("latent_group_ranges", {routes_, grouped_, tileDescs_, logits_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      graph.add("latent_group_ranges", {routes, grouped_, tileDescs_, logits_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     } else {
-      graph.add("latent_group", {routes_, grouped_, tileDescs_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
+      graph.add("latent_group", {routes, grouped_, tileDescs_}, params, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
     }
   } else if (rows >= 2 && !affine) {
-    graph.add("latent_group", {routes_, grouped_, tileDescs_},
+    graph.add("latent_group", {routes, grouped_, tileDescs_},
               GroupParams{count, 4u, expandFew, contractFew}, {1, 1, 1}, {LATENT_EXPERTS, 1, 1});
   }
 }
@@ -615,6 +623,7 @@ void HybridText::ggufExperts(CommandGraph &graph, const ExpertMatrix &m, bool ex
 }
 
 void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
+  const MetalBuffer &routes = routesBuffer();
   const uint32_t count = rows * LATENT_ROUTES;
   const auto *int8 = prefillInt8(w, rows, isPrefill);
   // Only gather once the mixer and shared FFN have released packed scratch.
@@ -641,15 +650,15 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                 {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
       graph.addresses(std::move(chunks));
     } else {
-      graph.add("latent_expand_streamed", {latent_, slots, routes_, expertHidden_}, {LATENT_HIDDEN / 16, count, 1});
+      graph.add("latent_expand_streamed", {latent_, slots, routes, expertHidden_}, {LATENT_HIDDEN / 16, count, 1});
       graph.addresses(chunks);
-      graph.add("latent_contract_streamed", {expertHidden_, std::move(slots), routes_, expertOut_},
+      graph.add("latent_contract_streamed", {expertHidden_, std::move(slots), routes, expertOut_},
                 {LATENT_WIDTH / 16, count, 1});
       graph.addresses(std::move(chunks));
     }
   } else if (w.expand.isGguf()) {
-    ggufExperts(graph, w.expand, true, latent_, routes_, grouped_, tileDescs_, expertHidden_, rows);
-    ggufExperts(graph, w.contract, false, expertHidden_, routes_, grouped_, tileDescs_, expertOut_, rows);
+    ggufExperts(graph, w.expand, true, latent_, routes, grouped_, tileDescs_, expertHidden_, rows);
+    ggufExperts(graph, w.contract, false, expertHidden_, routes, grouped_, tileDescs_, expertOut_, rows);
   } else {
     constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_HIDDEN * LATENT_WIDTH;
     const bool affine = w.expand.encoding == ExpertEncoding::Affine2G64;
@@ -661,8 +670,9 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
     if (rows >= 128) {
       const uint32_t tiles = count / 64 + LATENT_EXPERTS;
       if (int8) {
-        // Grouping consumed the route IDs. Reuse them for activation scales
-        // (one per token for W1, then one per grouped route for W2).
+        // Grouping consumed the route IDs. Reuse their scratch for activation
+        // scales (one per token for W1, then one per grouped route for W2),
+        // never a bound buffer, whose reader wants the IDs.
         const auto &xs = routes_;
         static_assert(GDP_PACKED_WIDTH * 2 >= LATENT_WIDTH * (1 + LATENT_ROUTES * 2));
         graph.add("latent_quantize_x", {latent_, delta.packed, xs}, {rows, 1, 1}, {32, 1, 1});
@@ -704,15 +714,15 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
                 {LATENT_WIDTH / 16, count, 1}, metal::IndirectGrid{tileDescs_, 16});
     } else {
       graph.add(affine ? "latent_expand_af2g64" : "latent_expand",
-                {latent_, w.expand.codes, w.expand.scales, routes_, expertHidden_},
+                {latent_, w.expand.codes, w.expand.scales, routes, expertHidden_},
                 {LATENT_HIDDEN / 16, count, 1});
       graph.add(affine ? "latent_contract_af2g64" : "latent_contract",
-                {expertHidden_, w.contract.codes, w.contract.scales, routes_, expertOut_},
+                {expertHidden_, w.contract.codes, w.contract.scales, routes, expertOut_},
                 {LATENT_WIDTH / 16, count, 1});
     }
   }
   graph.add(int8 ? "latent_combine_f32" : "latent_combine",
-            {int8 ? delta.packed : expertOut_, scales_, w.norm, latent_}, {rows, 1, 1});
+            {int8 ? delta.packed : expertOut_, routeWeightsBuffer(), w.norm, latent_}, {rows, 1, 1});
   if (rows <= 8 && w.up.inputs % 8 == 0 && !w.up.planes) {
     project(graph, w.up, latent_, update, rows, false, TextEpilogue::Add);
   } else {
@@ -723,7 +733,7 @@ void HybridText::routedExecute(CommandGraph &graph, const LatentWeights &w, uint
 
 void HybridText::routed(CommandGraph &graph, const LatentWeights &w, uint32_t rows, bool isPrefill) const {
   routedPrepare(graph, w, rows, isPrefill);
-  if (w.stream) w.stream->addLoad(graph, w.streamLayer, rows, isPrefill, routes_, tileDescs_);
+  if (w.stream) w.stream->addLoad(graph, w.streamLayer, rows, isPrefill, routesBuffer(), tileDescs_);
   routedExecute(graph, w, rows, isPrefill);
 }
 
@@ -1055,7 +1065,7 @@ void HybridText::predict(CommandGraph &graph, const PredictionWeights &w, const 
   if (w.routed.stream) {
     norm(w.shortcutNorm, shortcut);
     routedPrepare(graph, w.routed, rows);
-    w.routed.stream->addLoad(graph, w.routed.streamLayer, rows, false, routes_, tileDescs_, [&] {
+    w.routed.stream->addLoad(graph, w.routed.streamLayer, rows, false, routesBuffer(), tileDescs_, [&] {
       norm(w.attentionNorm, input);
       attention(graph, w.attention, cache, lanes, SparsePass::Prediction);
       graph.add("shared_routed_sum", {prediction, update}, {rows * WIDE_WIDTH / 256, 1, 1});

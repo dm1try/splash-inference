@@ -6,6 +6,7 @@
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
+#include "model/RouteTrace.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -95,6 +96,8 @@ public:
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static constexpr uint32_t streamedPrefillGroupChunks = 4;
+  // The target's, without the predictor's.
+  static constexpr uint32_t tracedLayers = expertLayers - 1;
   static bool isResidentRoot(const std::filesystem::path &root);
   static NemoLayout weightLayout(const std::filesystem::path &directory);
   // Resident MLX banks, including the embedded predictor only when loaded.
@@ -187,6 +190,10 @@ public:
   }
   void copyPage(uint32_t from, uint32_t to);
   void clearPage(uint32_t page);
+  // Traces the routes of the target's rows, not the predictor's, from the next command on.
+  [[nodiscard]] uint64_t routeSlotBytes() const noexcept;
+  void traceRoutes(bool on);
+  [[nodiscard]] const RouteTrace &routeTrace() const noexcept;
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
   [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
 

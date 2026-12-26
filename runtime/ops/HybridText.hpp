@@ -185,7 +185,14 @@ public:
                    const metal::MetalBuffer &tileDescs, const metal::MetalBuffer &out, uint32_t rows) const;
   // The rows from which GGUF experts run the matrix tile, and a tile's most routes there.
   static constexpr uint32_t kGgufBatchRows = 128, kGgufBatchTileRows = 32, kGgufTileRows = 4;
-  [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return routes_; }
+  // A routed layer's picks, LATENT_ROUTES expert ids (uint32) a row, and their weights (float32) go to the scratch, which
+  // the next layer writes over, or to the bound buffers, which must hold as many rows as the scratch.
+  void bindRoutes(metal::MetalBuffer routes, metal::MetalBuffer weights);
+  void unbindRoutes() noexcept { boundRoutes_ = {}, boundRouteWeights_ = {}; }
+  [[nodiscard]] const metal::MetalBuffer &routesBuffer() const noexcept { return boundRoutes_ ? boundRoutes_ : routes_; }
+  [[nodiscard]] const metal::MetalBuffer &routeWeightsBuffer() const noexcept {
+    return boundRouteWeights_ ? boundRouteWeights_ : scales_;
+  }
   [[nodiscard]] const metal::MetalBuffer &tileDescsBuffer() const noexcept { return tileDescs_; }
   void attention(metal::CommandGraph &graph, const SparseWeights &weights, const SparseHistory &cache,
                  uint32_t offset, uint32_t rows, SparsePass pass = SparsePass::Target) const;
@@ -253,6 +260,7 @@ private:
   bool int8Activations_;
   metal::MetalBuffer zeros_, expanded_, latent_, logits_, routes_, grouped_, tileDescs_, groupedLatent_, scales_,
       expertHidden_, expertOut_, routedOut_, unpacked_;
+  metal::MetalBuffer boundRoutes_, boundRouteWeights_;
   metal::MetalBuffer queries_, keys_, values_, indexQ_, indexK_, indexHeads_, scores_, positions_;
   metal::MetalBuffer selectScratch_, mqaPartials_, mqaMeta_;
   metal::MetalBuffer proxyXHalf_, proxyXBias_, proxyCandVal_, proxyCandRow_;

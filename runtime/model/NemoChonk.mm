@@ -2097,6 +2097,7 @@ struct NemoChonk::Impl final {
   static constexpr uint32_t tapRowBytes = tapCols * 2;
   Weights weights;
   ops::HybridText text;
+  RouteTrace routeTrace;
   std::vector<MetalBuffer> chunkStreams;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
   static_assert(verifyRows == maxDecodeRowsPerLane, "the verify buffers and the decode workspace bound a lane alike");
@@ -3210,6 +3211,16 @@ struct NemoChonk::Impl final {
     }
   }
 
+  // Unbinds first: a command that threw left its last slot bound, and the predictor routes through the scratch.
+  void beginRouteTrace() {
+    text.unbindRoutes();
+    routeTrace.beginCommand();
+  }
+  void bindRouteSlot(uint32_t routedLayer, uint32_t chunk) {
+    if (const RouteSlots *slots = routeTrace.slots())
+      text.bindRoutes(slots->experts(routedLayer, chunk), slots->weights(routedLayer, chunk));
+  }
+
   metal::CommandTicket forwardPrefillGroup(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                            uint32_t totalRows) {
     struct StreamsGuard {
@@ -3293,6 +3304,7 @@ struct NemoChonk::Impl final {
         part.rows = take;
         part.startPos = startPos;
         part.isLaneLast = (consumed + take == laneTotal);
+        routeTrace.add(item.lane, cIdx, ch.rows, take, startPos);
         if (hasExternalDraft && laneCapNeed[item.lane] > 0) {
           const uint32_t capBegin = laneCapStartPos[item.lane];
           const uint32_t capEnd = capBegin + laneCapNeed[item.lane];
@@ -3343,6 +3355,7 @@ struct NemoChonk::Impl final {
     // 2. Layer-major forward pass: every chunk visits layer L while layer L's
     // routed experts stay resident in RAM and layer L+1 prefetches ahead.
     size_t stateIndex = 0, historyIndex = 0;
+    uint32_t routedLayer = 0;
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
       const size_t layerStateIndex = stateIndex;
@@ -3353,6 +3366,7 @@ struct NemoChonk::Impl final {
       for (size_t c = 0; c < chunks.size(); ++c) {
         const auto &chunk = chunks[c];
         text.streams = chunkStreams[c];
+        if (layer.ffn && layer.ffn->shortcut) bindRouteSlot(routedLayer, static_cast<uint32_t>(c));
         const ops::WideWriter *pendingWriter = nullptr;
         bool inputReady = false;
         auto emitRead = [&](const ops::WideReader &r, const MetalBuffer &out) {
@@ -3473,7 +3487,9 @@ struct NemoChonk::Impl final {
 
       if (hasDelta) ++stateIndex;
       if (hasSparse) ++historyIndex;
+      if (layer.ffn && layer.ffn->shortcut) ++routedLayer;
     }
+    text.unbindRoutes();
 
     // 3. Readout per chunk + MTP cache fill + prevReadouts & final head rows.
     bool anyReadout = hasExternalDraft;
@@ -3660,6 +3676,7 @@ struct NemoChonk::Impl final {
       totalRows += rows;
     }
 
+    beginRouteTrace();
     if (allowPrefillGroup && totalRows > capacity)
       return forwardPrefillGroup(batch, std::move(completion), totalRows);
 
@@ -3675,6 +3692,7 @@ struct NemoChonk::Impl final {
       L.batchRowOffset = totalRows;
       L.batchRows = rows;
       L.lastStartPos = L.used;
+      routeTrace.add(item.lane, 0, totalRows, rows, L.used);
       L.pendingDraftCommit = hasExternalDraft && phase == Phase::Decode;
       const uint32_t pendingProps = item.proposals ? item.proposals : item.externalProposals;
       L.pending = pendingProps;
@@ -3899,10 +3917,12 @@ struct NemoChonk::Impl final {
       }
       pendingWriter = &m.writer;
     };
+    uint32_t routedLayer = 0;
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
       bool inputReady = false;
       if (layer.ffn && layer.ffn->shortcut) {
+        bindRouteSlot(routedLayer++, 0);
         if (layer.mixer) {
           emitReadPair(layer.ffn->shortcut->reader, text.shortcut, layer.mixer->reader, text.input);
           inputReady = true;
@@ -3959,6 +3979,7 @@ struct NemoChonk::Impl final {
         pendingWriter = &ffn.writer;
       }
     }
+    text.unbindRoutes();
 
     // 3. Target readout + batched LM head projection / argmax / GPU filter.
     bool anyReadout = false;
@@ -4224,6 +4245,21 @@ void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
 }
 
 uint32_t NemoChonk::length(uint32_t lane) const noexcept { return impl_->lanes.at(lane).used; }
+
+uint64_t NemoChonk::routeSlotBytes() const noexcept {
+  return RouteSlots::bytes(tracedLayers, impl_->prefillChunks, impl_->capacity);
+}
+
+void NemoChonk::traceRoutes(bool on) {
+  if (!on) return impl_->routeTrace.use({});
+  const auto routed = std::ranges::count_if(
+      impl_->weights.layers, [](const Layer &layer) { return layer.ffn && layer.ffn->shortcut; });
+  if (routed != tracedLayers) throw std::logic_error("unexpected number of routed layers");
+  impl_->routeTrace.use(
+      std::make_shared<RouteSlots>(impl_->backend, tracedLayers, impl_->prefillChunks, impl_->capacity));
+}
+
+const RouteTrace &NemoChonk::routeTrace() const noexcept { return impl_->routeTrace; }
 
 std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
   auto &lane = impl_->laneAt(0);

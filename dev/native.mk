@@ -12,7 +12,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 	elastic-kv-pool protocol native-engine-loop native-fd-transport ane-ffn-calibration
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
-	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
+	expert-chunk-layout expert-routing verify-budget lab lookup-proposals thinking legacy-weight-cache \
 	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
@@ -102,6 +102,7 @@ $(METAL_TEST_ENV) $T/q8-flash-attention $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/q8-chunked-prefill $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/delta-product $(LIB)
 $(METAL_TEST_ENV) $T/hybrid-text $(LIB)
+HYBRID_TEXT_ONLY=bound-routes $T/hybrid-text $(LIB)
 $(METAL_TEST_ENV) $T/sparse-select $(LIB)
 $(METAL_TEST_ENV) $T/gdn-metal $(LIB)
 $(METAL_TEST_ENV) $T/state-codec-metal $T/production-and-test.metallib
@@ -189,6 +190,7 @@ $T/engine-sim: dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/TimingProfile.
 	dev/tests/engine/engine_sim_test.cpp
 $T/weight-source: dev/tests/engine/weight_source_test.cpp
 $T/verify-budget: dev/tests/engine/verify_budget_test.cpp
+$T/lab: dev/tests/engine/lab_test.cpp
 $T/lookup-proposals: dev/tests/engine/lookup_proposals_test.cpp
 $T/thinking: dev/tests/engine/thinking_test.cpp
 $T/expert-chunk-layout: dev/tests/engine/expert_chunk_layout_test.cpp

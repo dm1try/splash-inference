@@ -1,5 +1,6 @@
 #pragma once
 
+#include "model/Lab.hpp"
 #include "model/Model.hpp"
 #include "model/NemoChonk.hpp"
 #include "model/RowCosts.hpp"
@@ -71,6 +72,8 @@ public:
                                             std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
+  // The JSON answer to a lab request.
+  [[nodiscard]] std::string lab(uint32_t operation, const Lab::Arguments &arguments);
   void preparePipelines() { model_.preparePipelines(); }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
   void setKvMemory(WeightMemory *kv) noexcept { model_.setKvMemory(kv); }
@@ -94,6 +97,7 @@ private:
   bool allocated_ = false;
   metal::AllocationAdmission admit_;
   NemoChonk model_;
+  Lab lab_{NemoChonk::tracedLayers};
   // The measured cost of a decode cycle's rows (CostLine), which sets each
   // lane's built-in predictor depth; none with an external draft.
   std::optional<CostLine> costLine_;

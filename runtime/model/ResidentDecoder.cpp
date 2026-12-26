@@ -625,6 +625,7 @@ StateAdmission ResidentDecoder::begin(const ModelRequest &request) {
   const auto freeIt = std::ranges::find_if(laneOwner_, [](const auto &owner) { return !owner.has_value(); });
   if (freeIt == laneOwner_.end()) return {.lane = {}, .failure = StateFailure::ConcurrencyLimit};
   sequences_.emplace(request.id, std::make_unique<Sequence>(request));
+  lab_.begin(request.id, static_cast<uint32_t>(request.prompt.size()));
   return resume(request);
 }
 
@@ -669,7 +670,20 @@ void ResidentDecoder::end(uint64_t id) {
       laneOwner_[lane].reset();
     }
     sequences_.erase(it);
+    lab_.end(id);
   }
+}
+
+std::string ResidentDecoder::lab(uint32_t operation, const Lab::Arguments &arguments) {
+  return lab_.answer(operation, arguments, [this](bool on) -> std::optional<std::string> {
+    if (!on) {
+      model_.traceRoutes(false);
+      return {};
+    }
+    const auto admitted = admit_(model_.routeSlotBytes(), [this] { model_.traceRoutes(true); });
+    if (admitted) return {};
+    return "no memory for the expert trace: " + std::string(metal::allocationFailureName(admitted.failure));
+  });
 }
 
 std::unique_ptr<StateRestore> ResidentDecoder::beginRestore(uint64_t id, uint32_t boundary,
@@ -793,6 +807,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               [this, sharedLanes, finalStage](std::vector<ModelStepResult> &results) {
                 for (auto &entry : *sharedLanes) {
                   model_.finishStep(entry.lane);
+                  lab_.count(entry.requestId, model_.routeTrace(), entry.lane, static_cast<uint32_t>(entry.tokens.size()));
                   auto &r = results[entry.resultIndex];
                   if (entry.captureSlot) {
                     model_.captureState(entry.lane, entry.captureSlot->bytes);
@@ -1166,6 +1181,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
       const auto cycleLanes = static_cast<uint32_t>(active.size());
       const double cycleMilliseconds = awakeMilliseconds() - started;
+      // The rows that stand: each lane's anchor and its accepted proposals.
+      for (const auto &e : active)
+        lab_.count(e.requestId, model_.routeTrace(), e.lane, 1 + results[e.resultIndex].acceptedDraftTokens);
       // A prompt-lookup lane verifies copied tokens without the predictor's
       // draft pass, so its cycle would price predictor depths too cheaply.
       if (costLine_ && !cycleFailed && !cycleLookup && cycleRows >= cycleLanes &&

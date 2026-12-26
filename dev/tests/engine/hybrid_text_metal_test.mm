@@ -14,6 +14,7 @@
 #include "model/NemoChonk.hpp"
 #include "model/NemoMlx.hpp"
 #include "model/ResidentDecoder.hpp"
+#include "model/RouteTrace.hpp"
 #include "model/StepScratch.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/ExecutionPlans.hpp"
@@ -556,6 +557,181 @@ void ggufRoutedChunk(MetalBackend &backend) {
     }
   }
   std::cout << "gguf routed chunk ok\n";
+}
+
+// Bound buffers take a routed layer's picks and weights, and change nothing else: the layer's output keeps its bytes at
+// each of the row counts that choose other kernels, and the buffers hold what routing alone leaves in the scratch. INT8
+// prefill writes activation scales over that scratch once the routes are grouped, so a run there checks that too.
+// Shader validation compiles its tile to code whose sums differ from run to run at 4096 rows, without a bound buffer too:
+// a run without validation judges those bytes.
+void boundRoutes(MetalBackend &backend) {
+  namespace ref = gguf_reference;
+  using namespace splash::ops;
+  constexpr uint32_t capacity = 4096;
+  constexpr uint64_t elements = uint64_t{LATENT_EXPERTS} * LATENT_WIDTH * LATENT_HIDDEN;
+  std::mt19937 rng(3160);
+  const auto matrix = [&](uint32_t outputs, uint32_t inputs) {
+    TextMatrix m{sharedBuffer(backend, uint64_t{outputs} * inputs * 2), outputs, inputs};
+    for (uint64_t i = 0; i < uint64_t{outputs} * inputs; ++i)
+      bits(m.values)[i] = roundBfloat16(float(int(rng() % 255) - 127) / 4096);
+    return m;
+  };
+  LatentWeights common;
+  common.gate = matrix(LATENT_EXPERTS, WIDE_WIDTH);
+  common.down = matrix(LATENT_WIDTH, WIDE_WIDTH);
+  common.up = matrix(WIDE_WIDTH, LATENT_WIDTH);
+  common.bias = zeros(backend, LATENT_EXPERTS * 4);
+  common.norm = sharedBuffer(backend, LATENT_WIDTH * 2);
+  std::fill_n(bits(common.norm), LATENT_WIDTH, roundBfloat16(1));
+  const auto source = sharedBuffer(backend, uint64_t{capacity} * WIDE_WIDTH * 2);
+  for (uint32_t i = 0; i < capacity * WIDE_WIDTH; ++i)
+    bits(source)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+
+  const auto check = [&](const LatentWeights &w, const std::string &name) {
+    HybridText text(backend, capacity, 8192, w.int8 != nullptr);
+    const uint64_t slotBytes = uint64_t{capacity} * LATENT_ROUTES * 4;
+    const auto routes = sharedBuffer(backend, slotBytes), weights = sharedBuffer(backend, slotBytes);
+    for (const uint32_t rows : {1u, 2u, 16u, 17u, 128u, capacity}) {
+      const std::string at = name + " at " + std::to_string(rows) + " rows";
+      const bool prefill = rows >= 128, judged = judges(!(w.int8 && prefill));
+      const uint64_t used = uint64_t{rows} * LATENT_ROUTES * 4;
+      const auto run = [&](bool whole) {
+        std::memcpy(text.shortcut.contents(), source.contents(), size_t{rows} * WIDE_WIDTH * 2);
+        std::memset(text.update.contents(), 0, size_t{rows} * WIDE_WIDTH * 2);
+        CommandGraph graph;
+        whole ? text.routed(graph, w, rows, prefill) : text.routedPrepare(graph, w, rows, prefill);
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        return std::vector<uint16_t>(bits(text.update), bits(text.update) + size_t{rows} * WIDE_WIDTH);
+      };
+      const auto copy = [&](const MetalBuffer &buffer) {
+        const auto *bytes = static_cast<const uint8_t *>(buffer.contents());
+        return std::vector<uint8_t>(bytes, bytes + used);
+      };
+      static_cast<void>(run(false));
+      const auto ids = copy(text.routesBuffer()), shares = copy(text.routeWeightsBuffer());
+      const auto plain = run(true);
+      require(std::ranges::any_of(plain, [](uint16_t v) { return (v & 0x7fff) != 0; }), at + ": the output is empty");
+      std::memset(routes.contents(), 0xa5, slotBytes);
+      std::memset(weights.contents(), 0xa5, slotBytes);
+      text.bindRoutes(routes, weights);
+      const auto traced = run(true);
+      text.unbindRoutes();
+      require(!judged || traced == plain, at + ": bound routes change the output");
+      const auto held = [&] { return copy(routes) == ids && copy(weights) == shares; };
+      require(held(), at + ": the bound buffers do not hold the routes and weights");
+      for (const auto &slot : {routes, weights}) {
+        const auto *bytes = static_cast<const uint8_t *>(slot.contents());
+        require(std::all_of(bytes + used, bytes + slotBytes, [](uint8_t b) { return b == 0xa5; }),
+                at + ": routing wrote past the rows of the bound buffers");
+      }
+      const auto after = run(true);
+      require((!judged || after == plain) && held(), at + ": an unbound layer still writes the bound buffers");
+      if (w.int8 && prefill)
+        require(copy(text.routesBuffer()) != ids, at + ": INT8 prefill no longer writes over the routes");
+      for (uint32_t row = 0; row < rows; ++row) {
+        double sum = 0;
+        for (uint32_t i = 0; i < LATENT_ROUTES; ++i) {
+          const size_t entry = size_t{row} * LATENT_ROUTES + i;
+          sum += static_cast<const float *>(weights.contents())[entry];
+          require(static_cast<const uint32_t *>(routes.contents())[entry] < LATENT_EXPERTS, at + ": a pick is no expert");
+        }
+        require(std::abs(sum / splash::model::kRoutedScale - 1) < 1e-5, at + ": a row's weights do not add up to the routed scale");
+      }
+    }
+    std::cout << "bound routes " << name << " ok\n";
+  };
+
+  {
+    // One bank for both matrices, whose sizes are equal: 0.8 GB rather than 1.6.
+    const auto codes = sharedBuffer(backend, elements / 2), exponents = sharedBuffer(backend, elements / 32);
+    auto *words = static_cast<uint32_t *>(codes.contents());
+    for (uint64_t i = 0; i < elements / 8; ++i) words[i] = rng();
+    auto *exponent = static_cast<uint8_t *>(exponents.contents());
+    std::memset(exponent, 120, elements / 32);
+    // One block below its contract channel's window of four exponents.
+    exponent[0] = 110;
+    LatentWeights w = common;
+    w.expand = w.contract = {codes, exponents};
+    check(w, "MXFP4");
+    if (backend.capabilities().gpuClass() >= splash::GpuClass::Apple10) {
+      auto int8 = std::make_shared<LatentInt8>();
+      int8->expandBase = sharedBuffer(backend, LATENT_EXPERTS * LATENT_HIDDEN);
+      int8->contractBase = sharedBuffer(backend, LATENT_EXPERTS * LATENT_WIDTH);
+      std::memset(int8->expandBase.contents(), 119, LATENT_EXPERTS * LATENT_HIDDEN);
+      std::memset(int8->contractBase.contents(), 119, LATENT_EXPERTS * LATENT_WIDTH);
+      int8->corrections = sharedBuffer(backend, sizeof(LatentInt8Correction));
+      *static_cast<LatentInt8Correction *>(int8->corrections.contents()) = {0, 0, 1};
+      int8->blocks = zeros(backend, 1);
+      w.int8 = std::move(int8);
+      check(w, "INT8");
+    }
+  }
+  if (KernelCalibration::of(backend.capabilities()).matmulLanes == MatmulLanes::Quads) {
+    constexpr uint32_t distinct = 4;
+    const auto packed = ref::repack(ref::Fmt(GGUF_FMT_IQ2XXS),
+                                    ref::makeNative(ref::Fmt(GGUF_FMT_IQ2XXS), distinct * LATENT_HIDDEN, LATENT_WIDTH, rng),
+                                    distinct * LATENT_HIDDEN, LATENT_WIDTH, nullptr);
+    const auto plane = [&](const std::vector<uint8_t> &bytes) {
+      auto buffer = sharedBuffer(backend, bytes.size() * (LATENT_EXPERTS / distinct));
+      for (uint32_t i = 0; i < LATENT_EXPERTS / distinct; ++i)
+        std::memcpy(static_cast<uint8_t *>(buffer.contents()) + i * bytes.size(), bytes.data(), bytes.size());
+      return buffer;
+    };
+    LatentWeights w = common;
+    w.expand = {plane(packed.w0), plane(packed.meta), ExpertEncoding::GgufPlanes,
+                kQuantFormats[GGUF_FMT_IQ2XXS].plane1_bytes ? plane(packed.w1) : MetalBuffer{}, GGUF_FMT_IQ2XXS};
+    w.contract = w.expand;
+    check(w, "IQ2_XXS");
+  }
+}
+
+// A command's rows are read back lane by lane, across prefill chunks, and slots change between commands only.
+void routeTrace(MetalBackend &backend) {
+  using splash::model::RoutedRows;
+  constexpr uint32_t layers = 3, chunks = 2, capacity = 4;
+  const auto slots = std::make_shared<splash::model::RouteSlots>(backend, layers, chunks, capacity);
+  const auto mark = [](uint32_t layer, uint32_t chunk, uint32_t row) { return layer * 100 + chunk * 10 + row; };
+  for (uint32_t layer = 0; layer < layers; ++layer)
+    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+      const auto experts = slots->experts(layer, chunk), weights = slots->weights(layer, chunk);
+      require(experts.sizeBytes() == capacity * LATENT_ROUTES * 4 && weights.sizeBytes() == experts.sizeBytes(),
+              "a route slot does not hold the command's rows");
+      for (uint32_t i = 0; i < capacity * LATENT_ROUTES; ++i) {
+        static_cast<uint32_t *>(experts.contents())[i] = mark(layer, chunk, i / LATENT_ROUTES);
+        static_cast<float *>(weights.contents())[i] = float(mark(layer, chunk, i / LATENT_ROUTES));
+      }
+    }
+  splash::model::RouteTrace trace;
+  // The marks of layer 1 and the positions, row by row.
+  const auto read = [&](uint32_t lane, uint32_t limit) {
+    std::vector<std::pair<uint32_t, uint32_t>> found;
+    trace.visit(lane, limit, [&](const RoutedRows &rows) {
+      for (uint32_t row = 0; row < rows.rows; ++row) {
+        const uint64_t at = rows.layerStride + uint64_t{row} * LATENT_ROUTES;
+        require(rows.weights[at] == float(rows.experts[at]), "a pick's weight is another's");
+        found.push_back({rows.position + row, rows.experts[at]});
+      }
+    });
+    return found;
+  };
+  using Found = std::vector<std::pair<uint32_t, uint32_t>>;
+  trace.beginCommand();
+  trace.add(0, 0, 0, 2, 7);
+  require(read(0, 2).empty(), "a command without slots has routes");
+  trace.use(slots);
+  require(!trace.slots(), "the slots changed under a command");
+  trace.beginCommand();
+  trace.add(5, 0, 0, 3, 40);
+  trace.add(2, 0, 3, 1, 9);
+  trace.add(2, 1, 0, 2, 10);
+  require(read(5, 3) == Found{{40, 100}, {41, 101}, {42, 102}}, "a lane's routes are another's");
+  require(read(5, 1) == Found{{40, 100}}, "a rejected row is read");
+  require(read(2, 3) == Found{{9, 103}, {10, 110}, {11, 111}}, "a lane's routes stop at its chunk");
+  trace.use({});
+  require(!read(5, 3).empty(), "the last command lost its routes");
+  trace.beginCommand();
+  require(!trace.slots() && read(5, 3).empty(), "tracing did not stop");
+  std::cout << "route trace ok\n";
 }
 
 // Matrices in planes against the CPU reference: each low-bit format alone, and mixes of three and five segments as
@@ -3832,6 +4008,11 @@ int main(int argc, char **argv) {
         (argc == 5 && std::string_view(argv[3]) != "dflash"))
       throw std::invalid_argument("usage: hybrid-text METALLIB [NANO_DIRECTORY [streamed | dflash DRAFT_DIR]]");
     MetalBackend backend(argv[1]);
+    if (const char *only = std::getenv("HYBRID_TEXT_ONLY")) {
+      if (std::string_view(only) != "bound-routes") throw std::invalid_argument("HYBRID_TEXT_ONLY is bound-routes");
+      boundRoutes(backend);
+      return 0;
+    }
     // Delta, sparse attention and the two expert projections share
     // scratch. Even a full-length score tile should fit the same arena.
     {
@@ -3853,6 +4034,8 @@ int main(int argc, char **argv) {
     groupedExperts(backend);
     ggufExperts(backend);
     ggufRoutedChunk(backend);
+    boundRoutes(backend);
+    routeTrace(backend);
     planeProjections(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);

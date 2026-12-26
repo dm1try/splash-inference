@@ -22,8 +22,10 @@ and again what validation compiles to other values: the tests' bitwise sections,
 the tiles whose values a validated run does not judge (`test::validationKeeps`),
 alone (`gguf-projection` with `GGUF_PROJECTION_ONLY=unjudged`), in a vision
 tower's projections (`dense-linear` `unjudged`) and under a LoRA adapter
-(`lora-peft` `muse` and `formats`), and a prompt chunk's pairs of rows
-(`paged-attention-plan` `16x2-sparse-int8`). The kernel tests include loading
+(`lora-peft` `muse` and `formats`), a prompt chunk's pairs of rows
+(`paged-attention-plan` `16x2-sparse-int8`), and an INT8 prompt chunk through
+experts whose routes are traced (`hybrid-text` with
+`HYBRID_TEXT_ONLY=bound-routes`). The kernel tests include loading
 small synthetic MLX, GGUF and vision sources and the GGUF kernels on synthetic
 tensors.
 
