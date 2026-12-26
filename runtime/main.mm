@@ -394,8 +394,8 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   limits.maxPromptTokens = limits.maxLogicalOutputTokens = context;
   NativeRuntime loop(config.nativeLoop, cache, *target, transport.outputSink(), limits);
   MemoryControl control(governor, backend, loop);
-  loop.serveLab([&](uint32_t operation, const std::array<uint64_t, 3> &arguments) {
-    return target->lab(operation, arguments);
+  loop.serveLab([&, optional = governor.optionalAdmission()](uint32_t operation, const std::array<uint64_t, 3> &arguments) {
+    return target->lab(operation, arguments, optional);
   });
   loop.serveStatus([&] {
     const bool healthy = backend.healthy();

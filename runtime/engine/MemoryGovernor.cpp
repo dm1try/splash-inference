@@ -275,6 +275,18 @@ metal::AllocationAdmission MemoryGovernor::allocationAdmission() noexcept {
   };
 }
 
+metal::AllocationAdmission MemoryGovernor::optionalAdmission() noexcept {
+  return [this, admit = allocationAdmission()](uint64_t bytes, const std::function<void()> &allocate) {
+    const struct Claim {
+      MemoryLedger &ledger;
+      const ClaimId id = ledger.open({.cls = ClaimClass::Optional, .timing = NeedTiming::Immediate});
+      ~Claim() { ledger.close(id); }
+    } claim{ledger_};
+    const Scope scope(*this, claim.id);
+    return admit(bytes, allocate);
+  };
+}
+
 metal::AllocationAdmission MemoryGovernor::unheldAdmission() noexcept {
   return [this, admit = allocationAdmission()](uint64_t bytes, const std::function<void()> &allocate) {
     // Set back as a level, where a Scope would leave a credit: unheld_ counts the memory until it is written.

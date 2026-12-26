@@ -72,8 +72,9 @@ public:
                                             std::function<void()> completion) override;
 
   [[nodiscard]] ModelTelemetry telemetry() const noexcept { return telemetry_; }
-  // The JSON answer to a lab request.
-  [[nodiscard]] std::string lab(uint32_t operation, const Lab::Arguments &arguments);
+  // The JSON answer to a lab request. `admit` is for the memory it may take, as no claim is open then for admit_.
+  [[nodiscard]] std::string lab(uint32_t operation, const Lab::Arguments &arguments,
+                                const metal::AllocationAdmission &admit);
   void preparePipelines() { model_.preparePipelines(); }
   WeightMemory &weightMemory() noexcept { return model_.weightMemory(); }
   void setKvMemory(WeightMemory *kv) noexcept { model_.setKvMemory(kv); }

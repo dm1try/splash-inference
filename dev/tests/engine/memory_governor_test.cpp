@@ -503,6 +503,28 @@ void testHostMemoryIsReadLive() {
   require(readings.size() > kWrites / 2, "the host's memory was read from an old copy while memory was written");
 }
 
+// The engine's frames are handled outside any claim: what one allocates for itself brings its own.
+void testAnOptionalAllocationNeedsNoClaim() {
+  test::metalStatistics() = {};
+  metal::MetalBackend backend("unused");
+  uint64_t available = 8 * kGiB;
+  MemoryGovernor governor(backend, 4 * kGiB, kGiB, kGiB, [&] { return hostMemory(available); }, 0);
+  const metal::AllocationAdmission admission = governor.optionalAdmission();
+  bool ran = false;
+  require(static_cast<bool>(admission(kGiB, [&] { ran = true; allocate(kGiB); })) && ran,
+          "an optional allocation outside a claim was refused");
+  const auto over = admission(4 * kGiB, [] { throw std::runtime_error("ran"); });
+  require(!over && over.failure == metal::AllocationFailure::EngineBudget, "an optional allocation passed the limit");
+  available = kGiB / 2;
+  require(!admission(kGiB, [] { throw std::runtime_error("ran"); }), "an optional allocation passed a short host");
+  available = 8 * kGiB;
+  rejects([&] { static_cast<void>(admission(kGiB, [] { throw std::runtime_error("broken"); })); }, "broken",
+          "the allocation's own failure was lost");
+  require(governor.ledger().claims().empty(), "an optional allocation left its claim open");
+  rejects([&] { static_cast<void>(governor.allocationAdmission()(kGiB, [] {})); }, "outside a claim's scope",
+          "an optional allocation left its scope open");
+}
+
 } // namespace
 
 int main() {
@@ -513,6 +535,7 @@ int main() {
     testHostHeldBytesAreCharged();
     testHostRefusalComesBeforeTheEngineLimit();
     testAnAllocationOutsideAClaimThrows();
+    testAnOptionalAllocationNeedsNoClaim();
     testReleasedBytesPayOnlyForTheirScope();
     testPooledStartUsesTheCurrentHostSample();
     testReleasedBytesPayPastTheLimitAndTheHeldRoom();

@@ -674,13 +674,14 @@ void ResidentDecoder::end(uint64_t id) {
   }
 }
 
-std::string ResidentDecoder::lab(uint32_t operation, const Lab::Arguments &arguments) {
-  return lab_.answer(operation, arguments, [this](bool on) -> std::optional<std::string> {
+std::string ResidentDecoder::lab(uint32_t operation, const Lab::Arguments &arguments,
+                                 const metal::AllocationAdmission &admit) {
+  return lab_.answer(operation, arguments, [&](bool on) -> std::optional<std::string> {
     if (!on) {
       model_.traceRoutes(false);
       return {};
     }
-    const auto admitted = admit_(model_.routeSlotBytes(), [this] { model_.traceRoutes(true); });
+    const auto admitted = admit(model_.routeSlotBytes(), [this] { model_.traceRoutes(true); });
     if (admitted) return {};
     return "no memory for the expert trace: " + std::string(metal::allocationFailureName(admitted.failure));
   });
