@@ -246,7 +246,8 @@ private:
   DenseLinear linear_;
   // The IQ4_XS planes of a head whose rows the draft reads.
   [[nodiscard]] static const QuantizedSegment &draftHeadPlanes(const TextMatrix &head);
-  Linear planeLinear_;
+  // The matrices in planes: a step's rows, and a chunk's.
+  Linear planeLinear_, planePrefill_;
   LinearScratch planeScratch_;
   uint32_t capacity_, context_;
   bool int8Activations_;

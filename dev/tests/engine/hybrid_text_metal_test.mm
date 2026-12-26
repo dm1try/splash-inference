@@ -601,6 +601,17 @@ void planeProjections(MetalBackend &backend) {
       values.insert(values.end(), part.begin(), part.end());
       name += (name.empty() ? "" : "+") + std::string(kQuantFormats[format].name);
     }
+    // The same segments over and over, for the INT8 tile, which takes no narrow matrix.
+    BlockWeights repeated;
+    uint32_t wideOutputs = 0;
+    while (wideOutputs < 3072)
+      for (const QuantizedSegment &s : weights.segments) {
+        repeated.segments.push_back(s);
+        repeated.segments.back().columnOffset = wideOutputs;
+        wideOutputs += s.outputSize;
+      }
+    TextMatrix wide{{}, wideOutputs, inputs};
+    wide.planes = std::make_shared<const Projection>(wideOutputs, inputs, std::move(repeated));
     TextMatrix matrix{{}, outputs, inputs}, exact = matrix;
     auto sums = std::make_shared<Projection>(outputs, inputs, weights);
     sums->destination = FloatOutput::Float32;
@@ -645,6 +656,33 @@ void planeProjections(MetalBackend &backend) {
       if (tall.empty()) tall.assign(got, got + size_t{rows} * outputs);
       require(std::equal(got, got + size_t{rows} * outputs, tall.begin()),
               name + " at " + std::to_string(rows) + " rows sums unlike " + std::to_string(stepRows));
+    }
+    // With INT8 activations: a step's bits stay, and a chunk's inputs round to 8 bits.
+    if (backend.capabilities().gpuClass() >= splash::GpuClass::Apple10) {
+      HybridText rounded(backend, capacity, 8192, true);
+      const std::array<const TextMatrix *, 1> wides{&wide};
+      text.reservePlanes(wides), rounded.reservePlanes(wides);
+      const uint32_t scaleInputs = KernelCalibration::of(backend.capabilities()).projection.prefillInt8Inputs;
+      const bool takes =
+          std::ranges::all_of(mix, [&](uint32_t f) { return quant_prefill_int8_inputs(f) >= scaleInputs; });
+      const auto exactOut = sharedBuffer(backend, uint64_t{capacity} * wideOutputs * 2);
+      const auto roundedOut = sharedBuffer(backend, uint64_t{capacity} * wideOutputs * 2);
+      for (const uint32_t rows : {1u, 8u, 64u, 128u, 129u, 2048u, 2049u, 4096u}) {
+        CommandGraph graph;
+        text.project(graph, wide, x, exactOut, rows);
+        rounded.project(graph, wide, x, roundedOut, rows);
+        static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+        double difference = 0, total = 0;
+        for (size_t i = 0; i < size_t{rows} * wideOutputs; ++i) {
+          const double want = widenBfloat16(bits(exactOut)[i]), got = widenBfloat16(bits(roundedOut)[i]);
+          difference += (got - want) * (got - want), total += want * want;
+        }
+        // A short chunk may keep the BF16 tile, and so does a format the INT8 one does not take on this GPU.
+        require(rows <= 128 || !takes ? difference == 0
+                                      : difference <= total * 1e-4 && (difference > 0 || rows < 2048),
+                name + " with INT8 activations at " + std::to_string(rows) + " rows: relative error " +
+                    std::to_string(std::sqrt(difference / total)));
+      }
     }
     std::cout << "plane projection " << name << " ok\n";
   }

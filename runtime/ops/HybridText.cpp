@@ -45,7 +45,10 @@ constexpr auto kExpertPairs = [] {
 
 HybridText::HybridText(metal::MetalBackend &backend, uint32_t rows, uint32_t context, bool int8Activations)
     : backend_(backend), linear_(backend.capabilities()),
-      planeLinear_(backend.capabilities(), Int8Activations::Off, StepKind::Decode), capacity_(rows), context_(context),
+      planeLinear_(backend.capabilities(), Int8Activations::Off, StepKind::Decode),
+      planePrefill_(backend.capabilities(), int8Activations ? Int8Activations::On : Int8Activations::Off,
+                    int8Activations ? StepKind::Prefill : StepKind::Decode),
+      capacity_(rows), context_(context),
       int8Activations_(int8Activations) {
   if (!rows || rows > 8192 || !context || context > 1048576)
     throw std::invalid_argument("invalid hybrid workspace");
@@ -156,7 +159,8 @@ void HybridText::reservePlanes(std::span<const TextMatrix *const> matrices) {
   LinearScratchSize size;
   for (const TextMatrix *m : matrices)
     if (m->planes)
-      size.include(planeLinear_.scratchSize(m->planes->shape(), std::min(capacity_, SPLASH_PREFILL_TOKEN_BUDGET)));
+      for (const Linear *linear : {&planeLinear_, &planePrefill_})
+        size.include(linear->scratchSize(m->planes->shape(), std::min(capacity_, SPLASH_PREFILL_TOKEN_BUDGET)));
   const auto bytes = [&](uint64_t count) {
     if (!count) return MetalBuffer{};
     scratch_.push_back(backend_.allocateBuffer(count, metal::BufferStorage::Shared, "hybrid text linear scratch"));
@@ -201,8 +205,10 @@ void HybridText::projectPlanes(CommandGraph &graph, const Projection &p, const M
     const auto from = [&](const MetalBuffer &b, uint64_t rowBytes) {
       return first ? backend_.view(b, first * rowBytes, b.sizeBytes() - first * rowBytes) : b;
     };
-    planeLinear_.addProjection(graph, from(x, inBytes), p, from(out, outBytes), count, planeScratch_,
-                               std::max(count, kSameSumsFrom));
+    // With INT8 activations a chunk's rows take them, as those of a Q8_0 matrix do.
+    const Linear &linear = step ? planeLinear_ : planePrefill_;
+    linear.addProjection(graph, from(x, inBytes), p, from(out, outBytes), count, planeScratch_,
+                         std::max(count, kSameSumsFrom));
   }
 }
 
