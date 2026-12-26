@@ -355,11 +355,13 @@ class LabExpertsTests(HarnessTestCase):
             target=lambda: answers.append(self.reply(harness, "s"))
         )
         client.start()
-        wait_until(lambda: len(runtime.calls) == 2)
+        # The call is listed before the server has it: a request parks once it has started.
+        wait_until(lambda: parked.started.is_set() and harness.backend.active)
         runtime.fail(harness.backend)
         runtime.calls[1].complete(error=failed)
-        parked.release.set()
         wait_until(lambda: harness.backend.parked)
+        # Not before: a request with output is not run again.
+        parked.release.set()
         runtime.outcomes.put(None)
         client.join(3)
         self.assertEqual(runtime.mode, 1)
