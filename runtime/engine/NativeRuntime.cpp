@@ -312,7 +312,7 @@ bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
 }
 
 bool NativeRuntime::handleLab(const protocol::LabRequestFrame &request) {
-  std::string json;
+  std::string json, reason = "the lab gave no answer";
   try {
     if (labProvider_)
       json = labProvider_(request.operation, request.arguments);
@@ -320,11 +320,19 @@ bool NativeRuntime::handleLab(const protocol::LabRequestFrame &request) {
       json = R"({"error":{"code":"lab_unsupported","message":"this engine serves no lab"}})";
     if (json.size() > limits_.maxStatusJsonBytes)
       json = R"({"error":{"code":"lab_too_large","message":"the lab's answer exceeds the frame limit"}})";
+  } catch (const std::exception &error) {
+    json.clear();
+    reason = error.what();
   } catch (...) {
     json.clear();
+    reason = "unknown exception";
   }
-  if (json.empty())
-    json = R"({"error":{"code":"lab_failed","message":"the lab could not answer"}})";
+  if (json.empty()) {
+    logLine("Lab request ", request.operation, " failed: ", reason);
+    // Its text goes into a JSON string as it is.
+    std::erase_if(reason, [](char c) { return c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20; });
+    json = R"({"error":{"code":"lab_failed","message":")" + reason.substr(0, 1024) + R"("}})";
+  }
   return send(protocol::LabJsonEvent{request.correlationId, std::move(json)});
 }
 

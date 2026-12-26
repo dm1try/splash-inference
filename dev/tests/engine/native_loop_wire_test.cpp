@@ -1478,8 +1478,8 @@ void testALabFailureIsAnAnswer() {
     return std::to_string(operation) + ":" + std::to_string(arguments[0] * 100 + arguments[1] * 10 + arguments[2]);
   });
   require(ask() == "260:567", "the lab did not get the operation and its arguments");
-  loop.serveLab([](uint32_t, const auto &) -> std::string { throw std::runtime_error("lab failed"); });
-  require(answers("lab_failed"), "a lab that throws was not answered as failed");
+  loop.serveLab([](uint32_t, const auto &) -> std::string { throw std::runtime_error("no \"room\"\n"); });
+  require(ask() == R"({"error":{"code":"lab_failed","message":"no room"}})", "a lab that throws did not say why");
   loop.serveLab([](uint32_t, const auto &) { return std::string(); });
   require(answers("lab_failed"), "an empty answer was not answered as failed");
   loop.serveLab([](uint32_t, const auto &) {
