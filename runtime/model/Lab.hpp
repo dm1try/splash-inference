@@ -21,12 +21,13 @@ enum class LabOperation : uint32_t {
   SetExpertTrace = 0x101,
   ExpertTotals = 0x102,
   KeptRequests = 0x103,
-  // Argument: the request's id.
+  // Arguments: the request's id, then the first of its output tokens to list and how many; none for its counters.
   RequestExperts = 0x104,
   ResetExpertTotals = 0x105,
 };
 
-enum class ExpertTraceMode : uint32_t { Off = 0, Counts = 1 };
+// Tokens: the counts, and each output token's own picks.
+enum class ExpertTraceMode : uint32_t { Off = 0, Counts = 1, Tokens = 2 };
 
 // What the lab knows of the model's requests: which finished last, and, while expert tracing is on, how
 // often each routed layer picked each expert and the share of the router's weight it gave. Empty until the first lab
@@ -34,22 +35,31 @@ enum class ExpertTraceMode : uint32_t { Off = 0, Counts = 1 };
 class Lab final {
 public:
   static constexpr size_t keptRequests = 64;
+  // Of all requests' tokens, 1,124 bytes each on 28 layers. The requests that ended first lose theirs first.
+  static constexpr size_t tokenBytes = 64'000'000;
+  // About 3.5 KB of JSON a token keep a page below the frame's 32 MiB.
+  static constexpr uint64_t tokensPerPage = 2000;
   using Arguments = std::array<uint64_t, 3>;
   // Turns the route slots on or off; answers why it could not.
   using TraceSwitch = std::function<std::optional<std::string>(bool on)>;
 
-  explicit Lab(uint32_t layers) : layers_(layers), totals_(layers) {}
+  explicit Lab(uint32_t layers, size_t tokenBudget = tokenBytes)
+      : layers_(layers), tokenBudget_(tokenBudget), totals_(layers) {}
 
   [[nodiscard]] std::string answer(uint32_t operation, const Arguments &arguments, const TraceSwitch &trace);
 
   // `promptTokens`: the prompt's, without a replay's own output.
   void begin(uint64_t id, uint32_t promptTokens) noexcept;
   // Rows of the request that ran and stand. Rows it ran before, which a replay runs again, count as replayed.
-  void count(uint64_t id, const RoutedRows &rows) noexcept;
-  // The trace's rows of `lane` that hold the request's `rows` next tokens.
-  void count(uint64_t id, const RouteTrace &trace, uint32_t lane, uint32_t rows) noexcept {
-    if (mode_ != ExpertTraceMode::Off)
-      trace.visit(lane, rows, [&](const RoutedRows &part) { count(id, part); });
+  // `tokens`: the token each row read.
+  void count(uint64_t id, const RoutedRows &rows, std::span<const uint32_t> tokens) noexcept;
+  // The trace's rows of `lane` that hold the request's next `tokens`.
+  void count(uint64_t id, const RouteTrace &trace, uint32_t lane, std::span<const uint32_t> tokens) noexcept {
+    if (mode_ == ExpertTraceMode::Off) return;
+    trace.visit(lane, static_cast<uint32_t>(tokens.size()), [&](const RoutedRows &part) {
+      count(id, part, tokens.first(part.rows));
+      tokens = tokens.subspan(part.rows);
+    });
   }
   void end(uint64_t id) noexcept;
 
@@ -69,6 +79,12 @@ private:
     Use prompt, generated;
     uint64_t requests = 0, replayed = 0;
   };
+  // Each output token's picks: the token's two halves, then for each layer its experts and their shares of 65535.
+  struct Tokens final {
+    std::deque<uint16_t> words;
+    // False where the budget left some out, which are then the last ones or all.
+    bool complete = true;
+  };
   struct Request final {
     uint64_t id = 0;
     uint32_t promptTokens = 0;
@@ -76,15 +92,23 @@ private:
     uint32_t countedTo = 0;
     // None where tracing was off, or changed while it ran.
     std::optional<Experts> experts;
+    // None but in the mode Tokens.
+    std::optional<Tokens> tokens;
     bool inTotals = true;
   };
 
   [[nodiscard]] std::string setMode(uint64_t mode, const TraceSwitch &trace);
   [[nodiscard]] std::string totals() const;
   [[nodiscard]] std::string kept() const;
-  [[nodiscard]] std::string request(uint64_t id) const;
+  [[nodiscard]] std::string request(uint64_t id, uint64_t from, uint64_t count) const;
+  void appendTokens(std::string &out, const Request &request, uint64_t from, uint64_t count) const;
+  // The rows from `first` on, the request's next output tokens.
+  void record(Request &request, const RoutedRows &rows, uint32_t first, std::span<const uint32_t> tokens);
+  void drop(Tokens &tokens) noexcept;
+  [[nodiscard]] size_t tokenWords() const noexcept { return 2 + size_t{layers_} * LATENT_ROUTES * 2; }
 
   uint32_t layers_;
+  size_t tokenBudget_, tokenBytes_ = 0;
   bool keeping_ = false;
   ExpertTraceMode mode_ = ExpertTraceMode::Off;
   std::unordered_map<uint64_t, Request> running_;

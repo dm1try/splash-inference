@@ -807,7 +807,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               [this, sharedLanes, finalStage](std::vector<ModelStepResult> &results) {
                 for (auto &entry : *sharedLanes) {
                   model_.finishStep(entry.lane);
-                  lab_.count(entry.requestId, model_.routeTrace(), entry.lane, static_cast<uint32_t>(entry.tokens.size()));
+                  lab_.count(entry.requestId, model_.routeTrace(), entry.lane, entry.tokens);
                   auto &r = results[entry.resultIndex];
                   if (entry.captureSlot) {
                     model_.captureState(entry.lane, entry.captureSlot->bytes);
@@ -1181,9 +1181,12 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       }
       const auto cycleLanes = static_cast<uint32_t>(active.size());
       const double cycleMilliseconds = awakeMilliseconds() - started;
-      // The rows that stand: each lane's anchor and its accepted proposals.
-      for (const auto &e : active)
-        lab_.count(e.requestId, model_.routeTrace(), e.lane, 1 + results[e.resultIndex].acceptedDraftTokens);
+      // The rows that stand: each lane's anchor and its accepted proposals, which are the step's output.
+      for (const auto &e : active) {
+        const auto &r = results[e.resultIndex];
+        lab_.count(e.requestId, model_.routeTrace(), e.lane,
+                   std::span<const uint32_t>(r.outputTokens).first(1 + r.acceptedDraftTokens));
+      }
       // A prompt-lookup lane verifies copied tokens without the predictor's
       // draft pass, so its cycle would price predictor depths too cheaply.
       if (costLine_ && !cycleFailed && !cycleLookup && cycleRows >= cycleLanes &&

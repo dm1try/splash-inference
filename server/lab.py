@@ -37,7 +37,9 @@ class Operation(IntEnum):
 
 
 # The values must match the engine's (ExpertTraceMode).
-MODES = {"off": 0, "counts": 1}
+MODES = {"off": 0, "counts": 1, "tokens": 2}
+# The most the engine lists at once (Lab::tokensPerPage).
+TOKENS_PER_PAGE = 2000
 
 _ROWS = ("prompt_rows", "generated_rows", "replayed_rows")
 _ERROR_STATUSES = {
@@ -169,11 +171,11 @@ class Lab:
         self.since = time.time()
         return self.answer(mode)
 
-    def request(self, reply_id, session):
-        """One request's counters, null where the engine counted none."""
+    def request(self, reply_id, session, page=None):
+        """One request's counters, or a page of its output tokens, (from, count); null where the engine kept none."""
         engine_id, entry = self._find(reply_id, session)
         try:
-            found = self.ask(Operation.REQUEST_EXPERTS, engine_id)
+            found = self.ask(Operation.REQUEST_EXPERTS, engine_id, *(page or ()))
         except APIError as error:
             if error.code != "request_not_kept":
                 raise
@@ -182,8 +184,10 @@ class Lab:
         return self.answer(
             found["mode"],
             request=_listed(entry, found["request"]),
-            prompt=found.get("prompt"),
-            generated=found.get("generated"),
+            **{
+                name: found.get(name)
+                for name in (("tokens",) if page else ("prompt", "generated"))
+            },
         )
 
     def _find(self, reply_id, session):
@@ -246,13 +250,26 @@ def _get_trace(lab, body):
     return lab.answer(lab.ask(Operation.KEPT_REQUESTS)["mode"])
 
 
+def _page(tokens):
+    if not isinstance(tokens, dict):
+        raise APIError(400, 'tokens must be {"from": F, "count": C}')
+    first, count = _fields(tokens, "from", "count")
+    first = 0 if first is None else first
+    count = TOKENS_PER_PAGE if count is None else count
+    if type(first) is not int or not 0 <= first < 2**32:
+        raise APIError(400, "tokens.from must be a whole number from 0")
+    if type(count) is not int or not 1 <= count <= TOKENS_PER_PAGE:
+        raise APIError(400, f"tokens.count must be from 1 to {TOKENS_PER_PAGE}")
+    return first, count
+
+
 def _post_usage(lab, body):
-    reply_id, session = _fields(body, "request", "session")
+    reply_id, session, tokens = _fields(body, "request", "session", "tokens")
     if not isinstance(reply_id, str):
         raise APIError(400, 'request must be a reply\'s id or "latest"')
     if session is not None and not isinstance(session, str):
         raise APIError(400, "session must be a string")
-    return lab.request(reply_id, session)
+    return lab.request(reply_id, session, None if tokens is None else _page(tokens))
 
 
 def _post_reset(lab, body):

@@ -11,15 +11,19 @@ namespace {
 
 // Seven digits keep a share's sum within 1e-6 of its rows at half the length of an exact double.
 constexpr int kShareDigits = 7;
+// A token's share is kept in 16 bits.
+constexpr double kShareSteps = 65535.0;
+constexpr int kTokenShareDigits = 4;
+constexpr uint16_t kNoExpert = 0xFFFF;
 
 void append(std::string &out, uint64_t value) {
   char text[24];
   out.append(text, std::to_chars(text, text + sizeof(text), value).ptr);
 }
 
-void append(std::string &out, double value) {
+void append(std::string &out, double value, int digits = kShareDigits) {
   char text[32];
-  out.append(text, std::to_chars(text, text + sizeof(text), value, std::chars_format::general, kShareDigits).ptr);
+  out.append(text, std::to_chars(text, text + sizeof(text), value, std::chars_format::general, digits).ptr);
 }
 
 void field(std::string &out, std::string_view name, uint64_t value) {
@@ -48,6 +52,7 @@ std::string_view name(ExpertTraceMode mode) noexcept {
   switch (mode) {
     case ExpertTraceMode::Off: return "off";
     case ExpertTraceMode::Counts: return "counts";
+    case ExpertTraceMode::Tokens: return "tokens";
   }
   return "off";
 }
@@ -90,13 +95,49 @@ void Lab::begin(uint64_t id, uint32_t promptTokens) noexcept {
   try {
     Request request{.id = id, .promptTokens = promptTokens};
     if (mode_ != ExpertTraceMode::Off) request.experts.emplace(layers_).requests = 1;
+    if (mode_ == ExpertTraceMode::Tokens) request.tokens.emplace();
     running_.insert_or_assign(id, std::move(request));
   } catch (...) {
     // Without the memory for its counters, a request is not kept.
   }
 }
 
-void Lab::count(uint64_t id, const RoutedRows &rows) noexcept {
+void Lab::drop(Tokens &tokens) noexcept {
+  tokenBytes_ -= tokens.words.size() * sizeof(uint16_t);
+  tokens.words = {};
+  tokens.complete = false;
+}
+
+void Lab::record(Request &request, const RoutedRows &rows, uint32_t first, std::span<const uint32_t> tokens) {
+  Tokens &kept = *request.tokens;
+  const size_t bytes = tokenWords() * sizeof(uint16_t);
+  for (uint32_t row = first; row < rows.rows && kept.complete; ++row) {
+    for (auto &older : kept_) {
+      if (tokenBytes_ + bytes <= tokenBudget_) break;
+      if (older.tokens && !older.tokens->words.empty()) drop(*older.tokens);
+    }
+    // The tokens are listed by their place in the output, so none may be missing before the last.
+    if (tokenBytes_ + bytes > tokenBudget_ ||
+        kept.words.size() != (rows.position + row - request.promptTokens) * tokenWords()) {
+      kept.complete = false;
+      break;
+    }
+    kept.words.push_back(static_cast<uint16_t>(tokens[row]));
+    kept.words.push_back(static_cast<uint16_t>(tokens[row] >> 16));
+    for (uint32_t layer = 0; layer < layers_; ++layer) {
+      const size_t at = layer * rows.layerStride + size_t{row} * LATENT_ROUTES;
+      for (size_t i = at; i < at + LATENT_ROUTES; ++i)
+        kept.words.push_back(rows.experts[i] < LATENT_EXPERTS ? static_cast<uint16_t>(rows.experts[i]) : kNoExpert);
+      for (size_t i = at; i < at + LATENT_ROUTES; ++i) {
+        const double share = std::isfinite(rows.weights[i]) ? double{rows.weights[i]} / double{kRoutedScale} : 0.0;
+        kept.words.push_back(static_cast<uint16_t>(std::lround(std::clamp(share, 0.0, 1.0) * kShareSteps)));
+      }
+    }
+    tokenBytes_ += bytes;
+  }
+}
+
+void Lab::count(uint64_t id, const RoutedRows &rows, std::span<const uint32_t> tokens) noexcept {
   const auto found = running_.find(id);
   if (found == running_.end() || !found->second.experts) return;
   Request &request = found->second;
@@ -110,15 +151,26 @@ void Lab::count(uint64_t id, const RoutedRows &rows) noexcept {
   request.experts->prompt.add(rows, replayed, prompt);
   request.experts->generated.add(rows, prompt, rows.rows);
   request.countedTo = std::max(request.countedTo, rows.position + rows.rows);
+  if (!request.tokens) return;
+  try {
+    record(request, rows, prompt, tokens);
+  } catch (...) {
+    // Without the row that the memory ran out in, which the budget has not counted yet.
+    request.tokens->words.resize(request.tokens->words.size() / tokenWords() * tokenWords());
+    request.tokens->complete = false;
+  }
 }
 
 void Lab::end(uint64_t id) noexcept {
   const auto found = running_.find(id);
   if (found == running_.end()) return;
   try {
+    if (kept_.size() == keptRequests) {
+      if (kept_.front().tokens) drop(*kept_.front().tokens);
+      kept_.pop_front();
+    }
     kept_.push_back(std::move(found->second));
     if (kept_.back().experts && kept_.back().inTotals) totals_.add(*kept_.back().experts);
-    if (kept_.size() > keptRequests) kept_.pop_front();
   } catch (...) {
     // It is not kept, then.
   }
@@ -130,7 +182,7 @@ std::string Lab::answer(uint32_t operation, const Arguments &arguments, const Tr
     case LabOperation::SetExpertTrace: return setMode(arguments[0], trace);
     case LabOperation::ExpertTotals: return totals();
     case LabOperation::KeptRequests: return kept();
-    case LabOperation::RequestExperts: return request(arguments[0]);
+    case LabOperation::RequestExperts: return request(arguments[0], arguments[1], arguments[2]);
     case LabOperation::ResetExpertTotals:
       totals_ = Experts(layers_);
       // The totals hold whole requests: one that runs now is left out of them.
@@ -141,7 +193,7 @@ std::string Lab::answer(uint32_t operation, const Arguments &arguments, const Tr
 }
 
 std::string Lab::setMode(uint64_t value, const TraceSwitch &trace) {
-  if (value > static_cast<uint64_t>(ExpertTraceMode::Counts))
+  if (value > static_cast<uint64_t>(ExpertTraceMode::Tokens))
     return error("lab_unsupported", "this engine has no such expert trace mode");
   const auto mode = static_cast<ExpertTraceMode>(value);
   const bool on = mode != ExpertTraceMode::Off;
@@ -149,7 +201,11 @@ std::string Lab::setMode(uint64_t value, const TraceSwitch &trace) {
     if (const auto refused = trace(on)) return error("lab_no_memory", *refused);
   // A request that runs now would hold only its rows from here on.
   if (mode != mode_)
-    for (auto &[id, running] : running_) running.experts.reset();
+    for (auto &[id, running] : running_) {
+      running.experts.reset();
+      if (running.tokens) drop(*running.tokens);
+      running.tokens.reset();
+    }
   mode_ = mode;
   keeping_ = true;
   return opened(mode_) + '}';
@@ -203,11 +259,50 @@ std::string Lab::kept() const {
   return out + "]}";
 }
 
-std::string Lab::request(uint64_t id) const {
+void Lab::appendTokens(std::string &out, const Request &request, uint64_t from, uint64_t count) const {
+  if (!request.tokens) {
+    out += "null";
+    return;
+  }
+  const auto &words = request.tokens->words;
+  const uint64_t available = words.size() / tokenWords();
+  from = std::min(from, available);
+  count = std::min({count, tokensPerPage, available - from});
+  out += "{\"from\":";
+  append(out, from);
+  field(out, "count", count);
+  field(out, "available", available);
+  out += request.tokens->complete ? ",\"complete\":true" : ",\"complete\":false";
+  out += ",\"entries\":[";
+  for (uint64_t index = from; index < from + count; ++index) {
+    const auto row = words.begin() + static_cast<ptrdiff_t>(index * tokenWords());
+    out += index == from ? "{\"index\":" : ",{\"index\":";
+    append(out, index);
+    field(out, "token", uint64_t{row[0]} | uint64_t{row[1]} << 16);
+    for (const bool shares : {false, true}) {
+      out += shares ? "]],\"share\":[[" : ",\"experts\":[[";
+      for (size_t i = 0; i < size_t{layers_} * LATENT_ROUTES; ++i) {
+        if (i) out += i % LATENT_ROUTES ? "," : "],[";
+        const uint16_t value =
+            row[static_cast<ptrdiff_t>(2 + (i / LATENT_ROUTES * 2 + shares) * LATENT_ROUTES + i % LATENT_ROUTES)];
+        if (shares) append(out, value / kShareSteps, kTokenShareDigits);
+        else if (value == kNoExpert) out += "null";
+        else append(out, uint64_t{value});
+      }
+    }
+    out += "]]}";
+  }
+  out += "]}";
+}
+
+std::string Lab::request(uint64_t id, uint64_t from, uint64_t count) const {
   const auto found = std::ranges::find(kept_, id, &Request::id);
   if (found == kept_.end()) return error("request_not_kept", "the engine no longer keeps this request, or never did");
   std::string out = opened(mode_) + ",\"request\":" + entry(*found);
-  if (found->experts) useFields(out, *found->experts);
+  if (count) {
+    out += ",\"tokens\":";
+    appendTokens(out, *found, from, count);
+  } else if (found->experts) useFields(out, *found->experts);
   else out += ",\"prompt\":null,\"generated\":null";
   return out + '}';
 }

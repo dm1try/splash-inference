@@ -74,19 +74,31 @@ void holds(const std::string &json, const std::string &section, const std::vecto
     require(std::abs(share[i] - expected[i] / LATENT_ROUTES) < 1e-5, what + ": wrong " + section + " share");
 }
 
+// The output token at `index`; the largest ids need more than 16 bits.
+uint32_t tokenAt(uint32_t index) { return 70'000 + index; }
+
 struct Bench {
-  Lab lab{kLayers};
+  explicit Bench(size_t tokenBudget = Lab::tokenBytes) : lab(kLayers, tokenBudget) {}
+  Lab lab;
   std::vector<bool> switched;
   std::optional<std::string> refusal;
 
-  std::string ask(LabOperation operation, uint64_t argument = 0) {
-    return lab.answer(static_cast<uint32_t>(operation), {argument, 0, 0}, [&](bool on) {
+  std::string ask(LabOperation operation, uint64_t argument = 0, uint64_t from = 0, uint64_t count = 0) {
+    return lab.answer(static_cast<uint32_t>(operation), {argument, from, count}, [&](bool on) {
       if (!refusal) switched.push_back(on);
       return refusal;
     });
   }
   std::string mode(ExpertTraceMode mode) { return ask(LabOperation::SetExpertTrace, static_cast<uint64_t>(mode)); }
-  void run(uint64_t id, uint32_t position, uint32_t rows) { lab.count(id, Rows(position, rows).view); }
+  // Each row reads the token its position names.
+  void run(uint64_t id, uint32_t position, uint32_t rows) {
+    std::vector<uint32_t> tokens(rows);
+    for (uint32_t i = 0; i < rows; ++i) tokens[i] = tokenAt(position + i);
+    lab.count(id, Rows(position, rows).view, tokens);
+  }
+  std::string tokens(uint64_t id, uint64_t from, uint64_t count) {
+    return ask(LabOperation::RequestExperts, id, from, count);
+  }
   std::string request(uint64_t id) { return ask(LabOperation::RequestExperts, id); }
   std::string totals() { return ask(LabOperation::ExpertTotals); }
 };
@@ -211,10 +223,108 @@ void rowsWithoutPicks() {
   Rows rows(0, 1);
   rows.experts[0] = LATENT_EXPERTS;
   rows.weights[1] = std::numeric_limits<float>::quiet_NaN();
-  b.lab.count(1, rows.view);
+  b.lab.count(1, rows.view, std::vector<uint32_t>{1});
   b.lab.end(1);
   const auto counts = numbers(b.request(1), "prompt", "counts");
   require(std::accumulate(counts.begin(), counts.end(), 0.0) == kLayers * LATENT_ROUTES - 2, "a pick of no expert counts");
+}
+
+// The entry of the output token at `index`, which ran at `position`.
+std::string tokenEntry(uint32_t index, uint32_t position) {
+  std::string experts, share;
+  for (uint32_t layer = 0; layer < kLayers; ++layer)
+    for (uint32_t i = 0; i < LATENT_ROUTES; ++i) {
+      const std::string_view before = i ? "," : layer ? "],[" : "";
+      experts += std::string(before) + std::to_string(position + layer + i);
+      share += std::string(before) + "0.1";
+    }
+  return "{\"index\":" + std::to_string(index) + ",\"token\":" + std::to_string(tokenAt(position)) +
+         ",\"experts\":[[" + experts + "]],\"share\":[[" + share + "]]}";
+}
+
+void tokensAreTheOutputs() {
+  Bench b;
+  b.mode(ExpertTraceMode::Counts);
+  b.lab.begin(1, 1);
+  b.run(1, 0, 2);
+  b.lab.end(1);
+  require(b.mode(ExpertTraceMode::Tokens) == "{\"mode\":\"tokens\"}" && b.switched == std::vector<bool>{true},
+          "the mode tokens is not the counts' trace with more");
+  b.lab.begin(2, 3);
+  b.run(2, 0, 4);
+  b.run(2, 4, 2);
+  // A replay: its rows are listed once, and one token had not run.
+  b.run(2, 1, 6);
+  b.lab.end(2);
+  require(has(b.tokens(1, 0, 5), ",\"tokens\":null}"), "a request counted without its tokens has some");
+  const std::string all = b.tokens(2, 0, 100);
+  require(has(all, "\"tokens\":{\"from\":0,\"count\":4,\"available\":4,\"complete\":true,\"entries\":[" + tokenEntry(0, 3) +
+                       "," + tokenEntry(1, 4) + "," + tokenEntry(2, 5) + "," + tokenEntry(3, 6) + "]}}"),
+          "wrong tokens: " + all.substr(0, 400));
+  require(has(b.tokens(2, 1, 2), "\"count\":2,\"available\":4,\"complete\":true,\"entries\":[" + tokenEntry(1, 4) + "," +
+                                     tokenEntry(2, 5) + "]}}"),
+          "a page holds other tokens");
+  require(has(b.tokens(2, ~0ULL, ~0ULL), "\"from\":4,\"count\":0,\"available\":4,\"complete\":true,\"entries\":[]}"),
+          "a page past the end holds tokens");
+  holds(b.request(2), "generated", {3, 4, 5, 6}, "the mode tokens");
+  // A mode change drops the tokens of a request that runs, as its counters.
+  b.lab.begin(3, 1);
+  b.run(3, 0, 3);
+  b.mode(ExpertTraceMode::Counts);
+  b.lab.end(3);
+  require(has(b.tokens(3, 0, 1), "\"counted\":false},\"tokens\":null}"), "a mode change kept a part of the tokens");
+}
+
+void tokensHaveABudget() {
+  constexpr size_t kToken = 2 * (2 + kLayers * LATENT_ROUTES * 2);
+  Bench b(5 * kToken + 1);
+  b.mode(ExpertTraceMode::Tokens);
+  for (const uint64_t id : {1, 2}) {
+    b.lab.begin(id, 1);
+    b.run(id, 0, 3);
+    b.lab.end(id);
+  }
+  // The third needs the first one's place only.
+  b.lab.begin(3, 1);
+  b.run(3, 0, 4);
+  b.lab.end(3);
+  require(has(b.tokens(1, 0, 9), "\"available\":0,\"complete\":false"), "the oldest tokens did not go first");
+  require(has(b.tokens(2, 0, 9), "\"available\":2,\"complete\":true") &&
+              has(b.tokens(3, 0, 9), "\"available\":3,\"complete\":true"),
+          "a newer request lost its tokens");
+  holds(b.request(1), "generated", {1, 2}, "a request whose tokens went");
+  // One request over the budget alone keeps its first tokens and all its counts.
+  b.lab.begin(4, 1);
+  b.run(4, 0, 4);
+  b.run(4, 4, 4);
+  b.run(4, 8, 1);
+  b.lab.end(4);
+  require(has(b.tokens(4, 0, 9), "\"available\":5,\"complete\":false"), "the budget does not hold");
+  require(has(b.request(4), "\"generated_rows\":8,"), "the budget took counts");
+  // Kept requests give their place back as they leave.
+  for (uint64_t id = 10; id < 10 + Lab::keptRequests; ++id) b.lab.begin(id, 1), b.lab.end(id);
+  b.lab.begin(5, 1);
+  b.run(5, 0, 6);
+  b.lab.end(5);
+  require(has(b.tokens(5, 0, 9), "\"available\":5,\"complete\":true"), "a request that left holds its place");
+}
+
+// The largest page of the real model stays below a frame's JSON limit.
+void aPageFitsAFrame() {
+  constexpr uint32_t kModelLayers = 28;
+  Lab lab(kModelLayers);
+  const auto trace = [](bool) { return std::optional<std::string>{}; };
+  static_cast<void>(lab.answer(static_cast<uint32_t>(LabOperation::SetExpertTrace), {2, 0, 0}, trace));
+  constexpr uint32_t kRows = Lab::tokensPerPage + 1;
+  const std::vector<uint32_t> experts(size_t{kModelLayers} * kRows * LATENT_ROUTES, LATENT_EXPERTS - 1);
+  const std::vector<float> weights(experts.size(), 0.0123456F);
+  lab.begin(1, 0);
+  lab.count(1, {0, kRows, experts.data(), weights.data(), uint64_t{kRows} * LATENT_ROUTES},
+            std::vector<uint32_t>(kRows, 260'000));
+  lab.end(1);
+  const auto page = lab.answer(static_cast<uint32_t>(LabOperation::RequestExperts), {1, 0, ~0ULL}, trace);
+  require(has(page, "\"count\":2000,\"available\":2001,"), "a page is not limited");
+  require(page.size() < 16'000'000, "the largest page has " + std::to_string(page.size()) + " bytes");
 }
 
 } // namespace
@@ -227,6 +337,9 @@ int main() {
     everyRequestIsKept();
     refusals();
     rowsWithoutPicks();
+    tokensAreTheOutputs();
+    tokensHaveABudget();
+    aPageFitsAFrame();
   } catch (const std::exception &error) {
     std::cerr << "lab_test: FAIL: " << error.what() << '\n';
     return 1;

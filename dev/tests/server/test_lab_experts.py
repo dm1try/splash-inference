@@ -64,7 +64,7 @@ class LabEngine(RecoveringRuntime):
             return {"error": {"code": self.refusal, "message": "refused here"}}
         if operation == Operation.SET_EXPERT_TRACE:
             self.mode = arguments[0]
-        mode = {"mode": ["off", "counts"][self.mode]}
+        mode = {"mode": list(lab_api.MODES)[self.mode]}
         if operation == Operation.KEPT_REQUESTS:
             return {**mode, "requests": [self.entry(each) for each in self.counted]}
         if operation == Operation.EXPERT_TOTALS:
@@ -72,6 +72,13 @@ class LabEngine(RecoveringRuntime):
         if operation == Operation.REQUEST_EXPERTS:
             if arguments[0] not in self.counted:
                 return {"error": {"code": "request_not_kept", "message": "gone"}}
+            if arguments[2]:
+                tokens = {"from": arguments[1], "count": arguments[2]}
+                return {
+                    **mode,
+                    "request": self.entry(arguments[0]),
+                    "tokens": tokens if self.mode == 2 else None,
+                }
             use = USE if self.counted[arguments[0]] else None
             return {
                 **mode,
@@ -231,6 +238,43 @@ class LabExpertsTests(HarnessTestCase):
         for body in ({}, {"request": 5}, {"request": first, "session": 1}, {"a": 1}):
             with self.subTest(body=body):
                 self.assertEqual(self.ask(harness, "POST", "usage", body)[0], 400)
+
+    def test_a_page_of_tokens_is_asked_of_the_engine(self):
+        harness, runtime = self.serve(mode="tokens")
+        reply = self.reply(harness)
+        for tokens, page in (
+            ({"from": 500, "count": 20}, (500, 20)),
+            ({"count": 1}, (0, 1)),
+            ({}, (0, lab_api.TOKENS_PER_PAGE)),
+        ):
+            with self.subTest(tokens=tokens):
+                status, answer = self.ask(
+                    harness, "POST", "usage", {"request": reply, "tokens": tokens}
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(answer["tokens"], {"from": page[0], "count": page[1]})
+                self.assertEqual(answer["request"]["id"], reply)
+                # The counts have an answer of their own.
+                self.assertNotIn("prompt", answer)
+        asked = len(runtime.asked)
+        for tokens in (
+            5,
+            {"from": -1},
+            {"from": 2**32},
+            {"count": 0},
+            {"count": lab_api.TOKENS_PER_PAGE + 1},
+            {"count": True},
+            {"to": 5},
+        ):
+            with self.subTest(tokens=tokens):
+                body = {"request": reply, "tokens": tokens}
+                self.assertEqual(self.ask(harness, "POST", "usage", body)[0], 400)
+        self.assertEqual(len(runtime.asked), asked)
+        self.ask(harness, "POST", "trace", {"mode": "counts"})
+        _, answer = self.ask(
+            harness, "POST", "usage", {"request": reply, "tokens": {"from": 0}}
+        )
+        self.assertIsNone(answer["tokens"])
 
     def test_only_the_last_64_are_listed(self):
         harness, _ = self.serve()
