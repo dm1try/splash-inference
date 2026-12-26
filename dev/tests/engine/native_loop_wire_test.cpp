@@ -1457,6 +1457,40 @@ void testTheGpuShareTakesEffectAtReadyAndByItsFrame() {
   }
 }
 
+// The lab only observes, so no answer of it, nor its failure, may end the engine or the running request.
+void testALabFailureIsAnAnswer() {
+  LoopFixture fixture;
+  engine::NativeRuntime &loop = fixture.loop;
+  loop.announceReady(protocol::peer::kTestReady);
+  require(loop.receive(protocol::peer::serialize(request(1))) && loop.tick() && loop.commandInFlight(),
+          "the request did not start a command");
+  const auto ask = [&] {
+    require(loop.receive(protocol::peer::serialize(protocol::LabRequestFrame{77, 0x104, {5, 6, 7}})),
+            "a lab request closed the connection");
+    const auto events = fixture.events();
+    const auto *event = std::get_if<protocol::LabJsonEvent>(&events.back());
+    require(event && event->correlationId == 77, "a lab request went unanswered");
+    return event->json;
+  };
+  const auto answers = [&](std::string_view code) { return ask().find(code) != std::string::npos; };
+  require(answers("lab_unsupported"), "a loop without a lab did not say so");
+  loop.serveLab([](uint32_t operation, const std::array<uint64_t, 3> &arguments) {
+    return std::to_string(operation) + ":" + std::to_string(arguments[0] * 100 + arguments[1] * 10 + arguments[2]);
+  });
+  require(ask() == "260:567", "the lab did not get the operation and its arguments");
+  loop.serveLab([](uint32_t, const auto &) -> std::string { throw std::runtime_error("lab failed"); });
+  require(answers("lab_failed"), "a lab that throws was not answered as failed");
+  loop.serveLab([](uint32_t, const auto &) { return std::string(); });
+  require(answers("lab_failed"), "an empty answer was not answered as failed");
+  loop.serveLab([](uint32_t, const auto &) {
+    return std::string(protocol::ProtocolLimits{}.maxStatusJsonBytes + 1, ' ');
+  });
+  require(answers("lab_too_large"), "an answer over the frame limit was not refused");
+  require(loop.commandInFlight() && loop.engineHealthy(), "the lab disturbed the engine");
+  runUntilIdle(loop);
+  require(loop.statusSnapshot().completed == 1, "the request did not complete after the lab's failures");
+}
+
 std::span<const test::TestCase> wireTests() {
   static constexpr test::TestCase kTests[] = {
       {"testWireLifecycleAndCacheHit", testWireLifecycleAndCacheHit},
@@ -1496,6 +1530,7 @@ std::span<const test::TestCase> wireTests() {
       {"testInvalidScoreFailsOneRequestAndKeepsTheBatch", testInvalidScoreFailsOneRequestAndKeepsTheBatch},
       {"testConstrainedMaskExchange", testConstrainedMaskExchange},
       {"testTheGpuShareTakesEffectAtReadyAndByItsFrame", testTheGpuShareTakesEffectAtReadyAndByItsFrame},
+      {"testALabFailureIsAnAnswer", testALabFailureIsAnAnswer},
   };
   return kTests;
 }

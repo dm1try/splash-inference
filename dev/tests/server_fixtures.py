@@ -500,6 +500,8 @@ class FakeRuntime:
         # The GPU shares set (set_gpu_share), in order, and the last.
         self.gpu_shares = []
         self.gpu_share = None
+        # The model's lab, called with an operation and its arguments; its answer is sent as JSON.
+        self.answer_lab = None
         self.threads = []
 
     @property
@@ -545,6 +547,12 @@ class FakeRuntime:
         return native_peer.status_event(
             gpu_share={"percent": percent, "paused_ms": 0.0}
         )
+
+    def lab(self, operation, arguments=(0, 0, 0), timeout=5.0):
+        if not self.ready:
+            raise engine_runtime.EngineUnhealthy("native process is not ready")
+        answer = self.answer_lab(operation, arguments)
+        return wire.LabJsonEvent(1, json.dumps(answer).encode())
 
     def submit(self, request, *, on_event=None, on_complete=None):
         if self.pending_count >= self.pending_limit:

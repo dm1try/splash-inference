@@ -27,7 +27,7 @@ from urllib.parse import unquote
 from install import assembly, hub
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import dialects, json_codec, lab, serve_options, serve_record, unix_socket
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -640,6 +640,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
         remaining_request_time(job.deadline)
         if self.client_disconnected():
             raise ConnectionResetError("client disconnected before submission")
+        if self.server.lab is not None:
+            self.server.lab.follow(job, self.route, self.headers.get("Session-Id"))
         self.app.backend.submit(job)
         self._submitted = job
 
@@ -947,6 +949,7 @@ ROUTES = {
         FrontendHandler._post_memory_release, fieldless=True
     ),
     ("POST", "/v1/gpu-share"): Route(FrontendHandler._post_gpu_share),
+    **{key: Route(handler) for key, handler in lab.ROUTES.items()},
 }
 
 
@@ -1035,6 +1038,8 @@ class FrontendServer(HTTPServer):
         )
         super().__init__(address, FrontendHandler, bind_and_activate)
         self.app = app
+        # What /v1/lab answers from; None without SPLASH_LAB=1.
+        self.lab = None
 
     def status(self):
         status = self.app.status()
@@ -1512,6 +1517,7 @@ def main():
         # Asked anew each time: a relaunched engine may find the cache in another
         # server's hands, and then has no replies file.
         app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
+        server.lab = lab.from_environment(backend, args.model, model_root)
         server.app = app
         # The app takes the server as ready from this record alone.
         serve_record.ready(args.serve_record)

@@ -477,7 +477,7 @@ class RuntimeCall:
 @dataclass(slots=True)
 class _StatusWaiter:
     event: threading.Event = field(default_factory=threading.Event)
-    result: wire.StatusJsonEvent | None = None
+    result: wire.StatusJsonEvent | wire.LabJsonEvent | None = None
     error: EngineRuntimeError | None = None
 
 
@@ -817,6 +817,22 @@ class MultiplexedRuntime:
     def gpu_share(self) -> int | None:
         with self._state_lock:
             return self._gpu_share
+
+    def lab(
+        self,
+        operation: int,
+        arguments: tuple[int, int, int] = (0, 0, 0),
+        timeout: float = 5.0,
+    ) -> wire.LabJsonEvent:
+        """Ask the model's lab, whose JSON may be a refusal."""
+        return self._status(
+            timeout,
+            None,
+            False,
+            lambda correlation_id: wire.LabRequestFrame(
+                correlation_id, operation, arguments
+            ),
+        )
 
     def _status(
         self,
@@ -1425,7 +1441,7 @@ class MultiplexedRuntime:
 
         if isinstance(message, wire.StartFailedEvent):
             raise EngineStartFailed(message)
-        if isinstance(message, wire.StatusJsonEvent):
+        if isinstance(message, (wire.StatusJsonEvent, wire.LabJsonEvent)):
             self._dispatch_status(message)
             return
         if isinstance(message, wire.ErrorEvent):
@@ -1506,9 +1522,10 @@ class MultiplexedRuntime:
             )
         raise ProtocolFatal(event.message.decode("utf-8", errors="replace"))
 
-    def _dispatch_status(self, event: wire.StatusJsonEvent) -> None:
+    def _dispatch_status(self, event: wire.StatusJsonEvent | wire.LabJsonEvent) -> None:
         with self._state_lock:
-            self._last_status = event
+            if isinstance(event, wire.StatusJsonEvent):
+                self._last_status = event
             waiter = self._status_waiters.pop(event.correlation_id, None)
             if waiter is None:
                 if 0 < event.correlation_id <= self._last_status_id:

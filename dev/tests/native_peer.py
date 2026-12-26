@@ -16,6 +16,8 @@ _MASK_RESPONSE = struct.Struct("<QQII")
 _ID = struct.Struct("<Q")
 # Correlation id, percent.
 _GPU_SHARE = struct.Struct("<QI")
+# Correlation id, operation, three arguments.
+_LAB_REQUEST = struct.Struct("<QI3Q")
 # Request id, span index; the pixels follow.
 _IMAGE_PIXELS = struct.Struct("<QI")
 
@@ -168,6 +170,11 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             return wire.FrameType.STATUS_JSON, _ID.pack(
                 event.correlation_id
             ) + event.json
+        case wire.LabJsonEvent():
+            return (
+                wire.FrameType.LAB_JSON,
+                _ID.pack(event.correlation_id) + event.json,
+            )
     raise TypeError(f"{type(event).__name__} is not an engine event")
 
 
@@ -321,6 +328,9 @@ def decode_client_frame(
             return wire.StopFrame(*_ID.unpack(payload))
         case wire.FrameType.GPU_SHARE:
             return wire.GpuShareFrame(*_GPU_SHARE.unpack(payload))
+        case wire.FrameType.LAB_REQUEST:
+            correlation_id, operation, *arguments = _LAB_REQUEST.unpack(payload)
+            return wire.LabRequestFrame(correlation_id, operation, tuple(arguments))
         case wire.FrameType.IMAGE_PIXELS:
             request_id, span = _IMAGE_PIXELS.unpack_from(payload)
             return wire.ImagePixelsFrame(

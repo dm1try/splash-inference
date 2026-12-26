@@ -35,6 +35,7 @@ enum class FrameType : uint16_t {
   Stop = 0x0006,
   GpuShare = 0x0007,
   ImagePixels = 0x0008,
+  LabRequest = 0x0040,
 
   Ready = 0x0100,
   Start = 0x0101,
@@ -47,6 +48,7 @@ enum class FrameType : uint16_t {
   StartFailed = 0x0109,
   Warming = 0x010A,
   PixelsRequest = 0x010B,
+  LabJson = 0x0140,
 };
 
 enum class FailureClass : uint8_t {
@@ -204,6 +206,7 @@ struct RequestFrame {
 //   Stop           u64 requestId
 //   GpuShare       u64 correlationId, u32 percent
 //   ImagePixels    u64 requestId, u32 span index, the image's pixels
+//   LabRequest     u64 correlationId, u32 operation, 3 u64 arguments
 //   Ready          u32 maxConcurrentRequests, u32 maxContextTokens, u8 vision,
 //                  u32 vocabularySize, u32 maskRows, u32 stop token count,
 //                  u32 stop tokens, the replies file's path
@@ -224,6 +227,7 @@ struct RequestFrame {
 //                  u64 requestId, u8 capacityLimit, u32 fitsTokens, u32 code
 //                  bytes, u32 message bytes, the code, the message
 //   StatusJson     u64 correlationId, the JSON
+//   LabJson        u64 correlationId, the JSON
 //   StartFailed    u8 kind, u8 bound, u64 requiredBytes, u64 budgetBytes,
 //                  u32 planContextTokens, u32 message bytes, the message
 //   Warming        u32 stepsDone, u32 steps
@@ -269,6 +273,15 @@ struct GpuShareFrame {
   uint32_t percent = 100;
 
   bool operator==(const GpuShareFrame &) const = default;
+};
+
+// Asks the model's lab, whose operations and answers are the model's own. A LabJson answers each, a refusal too.
+struct LabRequestFrame {
+  uint64_t correlationId = 0;
+  uint32_t operation = 0;
+  std::array<uint64_t, 3> arguments{};
+
+  bool operator==(const LabRequestFrame &) const = default;
 };
 
 // The uint8 RGB pixels the engine asked for, of one span's grid of imagePatchPixels patches, its frames back to back.
@@ -397,6 +410,14 @@ struct StatusJsonEvent {
   bool operator==(const StatusJsonEvent &) const = default;
 };
 
+// Bounded as the status is.
+struct LabJsonEvent {
+  uint64_t correlationId = 0;
+  std::string json;
+
+  bool operator==(const LabJsonEvent &) const = default;
+};
+
 // Why a start failed. The values must match server/protocol.py's StartFailureKind.
 enum class StartFailureKind : uint8_t {
   // A defect, or a failure the engine does not class.
@@ -448,11 +469,12 @@ struct StartFailedEvent {
 
 using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
                                    StatusRequestFrame, ReleaseRequestFrame,
-                                   StopFrame, GpuShareFrame, ImagePixelsFrame>;
+                                   StopFrame, GpuShareFrame, ImagePixelsFrame,
+                                   LabRequestFrame>;
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent, PixelsRequestEvent>;
+                 StartFailedEvent, WarmingEvent, PixelsRequestEvent, LabJsonEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;

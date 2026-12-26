@@ -1511,6 +1511,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(status.json, READY_STATUS)
         self.assertEqual(process.stdin.messages(wire.StatusRequestFrame), [])
 
+    def test_a_lab_request_is_answered_by_its_own_json(self):
+        answering = threading.Event()
+
+        def handler(process, message):
+            if isinstance(message, wire.StatusRequestFrame):
+                answer_status(process, message)
+            elif isinstance(message, wire.LabRequestFrame) and answering.is_set():
+                process.send(wire.LabJsonEvent(message.correlation_id, b"{}"))
+
+        factory = FakeFactory(handler)
+        runtime = engine_runtime.MultiplexedRuntime(
+            process_factory=factory, eager_start=True
+        )
+        self.addCleanup(runtime.close)
+        process = factory.processes[0]
+        with self.assertRaises(TimeoutError):
+            runtime.lab(0x104, (5, 6, 7), timeout=0.02)
+        late = process.stdin.messages(wire.LabRequestFrame)[0]
+        self.assertEqual((late.operation, late.arguments), (0x104, (5, 6, 7)))
+        process.send(wire.LabJsonEvent(late.correlation_id, b"[]"))
+        answering.set()
+        status = runtime.status(timeout=1.0)
+        self.assertEqual(runtime.lab(0x103, timeout=1.0).json, b"{}")
+        # The crash trace and the probes read the last status, which no lab answer is.
+        self.assertIs(runtime._last_status, status)
+        self.assertTrue(runtime.ready)
+
     def gpu_share_runtime(self, factory):
         launches = []
 

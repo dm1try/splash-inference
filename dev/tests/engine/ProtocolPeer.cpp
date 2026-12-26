@@ -165,6 +165,14 @@ FrameType write(Writer &out, const GpuShareFrame &share) {
   return FrameType::GpuShare;
 }
 
+FrameType write(Writer &out, const LabRequestFrame &request) {
+  out.u64(request.correlationId);
+  out.u32(request.operation);
+  for (const uint64_t argument : request.arguments)
+    out.u64(argument);
+  return FrameType::LabRequest;
+}
+
 FrameType write(Writer &out, const ImagePixelsFrame &pixels) {
   out.u64(pixels.requestId);
   out.u32(pixels.span);
@@ -287,6 +295,12 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
   }
   case FrameType::StatusJson: {
     StatusJsonEvent event;
+    event.correlationId = in.u64();
+    event.json = in.rest();
+    return event;
+  }
+  case FrameType::LabJson: {
+    LabJsonEvent event;
     event.correlationId = in.u64();
     event.json = in.rest();
     return event;

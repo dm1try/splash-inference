@@ -5,6 +5,7 @@
 #include "engine/Protocol.hpp"
 #include "engine/RuntimeMetrics.hpp"
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -35,12 +36,16 @@ class NativeRuntime final : private EngineEventSink {
 public:
   using ByteSink = std::function<void(std::span<const uint8_t>)>;
   using StatusProvider = std::function<std::string()>;
+  // An operation and its arguments to a JSON document.
+  using LabProvider = std::function<std::string(uint32_t, const std::array<uint64_t, 3> &)>;
 
   NativeRuntime(NativeLoopConfig config, engine::Cache &cache, model::Model &model,
                 ByteSink output, protocol::ProtocolLimits limits);
 
   // To be called before any frame arrives: a status request without a source fails the engine.
   void serveStatus(StatusProvider provider);
+  // Without one every lab request is answered lab_unsupported.
+  void serveLab(LabProvider provider) { labProvider_ = std::move(provider); }
 
   // False means the connection must close; request-scoped errors return true.
   bool receive(std::span<const uint8_t> bytes);
@@ -111,6 +116,8 @@ private:
   bool handleRelease(const protocol::ReleaseRequestFrame &release);
   bool handleGpuShare(const protocol::GpuShareFrame &share);
   bool handlePixels(protocol::ImagePixelsFrame &pixels);
+  // The lab only observes: its failure is an error document, never the engine's.
+  bool handleLab(const protocol::LabRequestFrame &request);
   // A frame that names a request but breaks its rules fails that request only.
   bool handleResponseIssue(protocol::ProtocolIssue issue, LaneOutcome outcome);
   bool handleIssue(protocol::ProtocolIssue issue);
@@ -146,6 +153,7 @@ private:
   NativeLoopConfig config_;
   ByteSink output_;
   StatusProvider statusProvider_;
+  LabProvider labProvider_;
   protocol::ProtocolLimits limits_;
   protocol::FrameParser parser_;
   // Before core_, which reports to it through this loop's EngineEventSink.

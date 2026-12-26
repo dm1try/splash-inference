@@ -53,6 +53,8 @@ _MASK_RESPONSE = struct.Struct("<QQII")
 _CORRELATION = struct.Struct("<Q")
 # Correlation id, percent.
 _GPU_SHARE = struct.Struct("<QI")
+# Correlation id, operation, three arguments.
+_LAB_REQUEST = struct.Struct("<QI3Q")
 # Request id, span index; the pixels follow.
 _IMAGE_PIXELS = struct.Struct("<QI")
 # Concurrent requests, context, vision, vocabulary, mask rows, stop count.
@@ -69,6 +71,7 @@ _DONE = struct.Struct("<QBBIIQQQIIIII")
 # Failure class, retryable, retry after, request, capacity limit, fits tokens,
 # code bytes, message bytes.
 _ERROR = struct.Struct("<BBIQBIII")
+# StatusJson and LabJson: one correlation id; the JSON follows.
 _STATUS_JSON = struct.Struct("<Q")
 # Kind, bound, required bytes, budget bytes, plan context, message bytes.
 _START_FAILED = struct.Struct("<BBQQII")
@@ -103,6 +106,7 @@ class FrameType(IntEnum):
     STOP = 0x0006
     GPU_SHARE = 0x0007
     IMAGE_PIXELS = 0x0008
+    LAB_REQUEST = 0x0040
 
     READY = 0x0100
     START = 0x0101
@@ -115,6 +119,7 @@ class FrameType(IntEnum):
     START_FAILED = 0x0109
     WARMING = 0x010A
     PIXELS_REQUEST = 0x010B
+    LAB_JSON = 0x0140
 
 
 # The frame types the engine sends; the others are the server's.
@@ -131,6 +136,7 @@ _EVENT_TYPES = frozenset(
         FrameType.START_FAILED,
         FrameType.WARMING,
         FrameType.PIXELS_REQUEST,
+        FrameType.LAB_JSON,
     }
 )
 
@@ -385,6 +391,15 @@ class GpuShareFrame:
     percent: int
 
 
+@dataclass(slots=True, frozen=True)
+class LabRequestFrame:
+    """Ask the model's lab; a lab JSON answers it, a refusal too."""
+
+    correlation_id: int
+    operation: int
+    arguments: tuple[int, int, int] = (0, 0, 0)
+
+
 # Sent before Ready: once as the warm-up begins, then as each step ends.
 @dataclass(slots=True, frozen=True)
 class WarmingEvent:
@@ -539,6 +554,13 @@ class StatusJsonEvent:
     json: bytes
 
 
+# The answer of the model's lab, opaque here as the status is.
+@dataclass(slots=True, frozen=True)
+class LabJsonEvent:
+    correlation_id: int
+    json: bytes
+
+
 # The values must match the engine's.
 class StartFailureKind(IntEnum):
     INTERNAL = 0
@@ -583,6 +605,7 @@ ClientMessage: TypeAlias = (
     | StopFrame
     | GpuShareFrame
     | ImagePixelsFrame
+    | LabRequestFrame
 )
 EngineEvent: TypeAlias = (
     ReadyEvent
@@ -596,6 +619,7 @@ EngineEvent: TypeAlias = (
     | StartFailedEvent
     | WarmingEvent
     | PixelsRequestEvent
+    | LabJsonEvent
 )
 
 
@@ -686,6 +710,8 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_CORRELATION.size, _CORRELATION.size)
         case FrameType.GPU_SHARE:
             bounds = (_GPU_SHARE.size, _GPU_SHARE.size)
+        case FrameType.LAB_REQUEST:
+            bounds = (_LAB_REQUEST.size, _LAB_REQUEST.size)
         case FrameType.IMAGE_PIXELS:
             # The engine checks the exact size: the frame does not name the patch side.
             bounds = (_IMAGE_PIXELS.size + 1, MAX_FRAME_PAYLOAD_BYTES)
@@ -708,7 +734,7 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_DONE.size, _DONE.size + MAX_SCORE_TOKENS * 4)
         case FrameType.ERROR:
             bounds = (_ERROR.size, _ERROR.size + MAX_ERROR_STRING_BYTES * 2)
-        case FrameType.STATUS_JSON:
+        case FrameType.STATUS_JSON | FrameType.LAB_JSON:
             bounds = (_STATUS_JSON.size, _STATUS_JSON.size + MAX_STATUS_JSON_BYTES)
         case FrameType.START_FAILED:
             bounds = (_START_FAILED.size, _START_FAILED.size + MAX_ERROR_STRING_BYTES)
@@ -911,6 +937,14 @@ def serialize_message(message: ClientMessage) -> bytearray:
         if isinstance(message, GpuShareFrame):
             return _fixed_frame(
                 FrameType.GPU_SHARE, _GPU_SHARE, message.correlation_id, message.percent
+            )
+        if isinstance(message, LabRequestFrame):
+            return _fixed_frame(
+                FrameType.LAB_REQUEST,
+                _LAB_REQUEST,
+                message.correlation_id,
+                message.operation,
+                *message.arguments,
             )
         if isinstance(message, ImagePixelsFrame):
             return _image_pixels_frame(message)
@@ -1294,9 +1328,11 @@ def _decode_event(frame: Frame) -> EngineEvent:
             CapacityLimit(limit),
             fits_tokens,
         )
-    if frame_type is FrameType.STATUS_JSON:
+    if frame_type in (FrameType.STATUS_JSON, FrameType.LAB_JSON):
         (correlation_id,) = _STATUS_JSON.unpack_from(payload)
         json = payload[_STATUS_JSON.size :]
+        if frame_type is FrameType.LAB_JSON:
+            return LabJsonEvent(correlation_id, json)
         if not json:
             _fatal(IssueCode.LIMIT_EXCEEDED, "status JSON is empty")
         return StatusJsonEvent(correlation_id, json)

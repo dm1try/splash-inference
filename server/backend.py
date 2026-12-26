@@ -212,6 +212,8 @@ class Job:
     # A 128-bit hash of the request's cache_salt; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
+    # Called with the engine's request id and the result once the engine ends the request, before the client is told.
+    finished: Callable[[int, NativeResult], None] | None = None
 
     @property
     def may_call_tools(self):
@@ -528,6 +530,8 @@ class NativeBackend:
         self.wakeup = threading.Event()
         # Called without the lock once relaunching has stopped for good, with the reason.
         self.on_stopped: Callable[[str], None] | None = None
+        # Called once a relaunched engine is ready, before it gets a request. It must not raise.
+        self.relaunched: Callable[[], None] | None = None
         # `telling` serialises calls to the follower, so that the last one tells the latest state.
         self.follower: Callable[[bool], None] | None = None
         self.told_recovering = False
@@ -793,6 +797,8 @@ class NativeBackend:
                 return
             # A failure after this point, or even before it returns, is reported by the runtime's listener.
             self.runtime.wait_ready()
+            if self.relaunched is not None:
+                self.relaunched()
         except Exception as error:
             self._failed(
                 "Engine restart failed",
@@ -1095,8 +1101,26 @@ class NativeBackend:
         if refusal := self.refusal():
             raise refusal
         restarts = self.runtime.restart_count
+        event = self._answer(ask, timeout)
+        if event is None:
+            return None
+        snapshot = self._decode_status_event(event)
+        self._cache_status(snapshot, restarts)
+        return snapshot
+
+    def lab(self, operation, *arguments, timeout=5.0):
+        """The model lab's answer, decoded; its refusal too. Raises a 503 as _ask_engine does."""
+        if refusal := self.refusal():
+            raise refusal
+        arguments = (*arguments, 0, 0, 0)[:3]
+        event = self._answer(
+            functools.partial(self.runtime.lab, operation, arguments), timeout
+        )
+        return json_codec.loads(event.json)
+
+    def _answer(self, ask, timeout):
         try:
-            event = ask(timeout=timeout)
+            return ask(timeout=timeout)
         except TimeoutError:
             # The engine answers only between commands, and a command can be long.
             raise APIError(
@@ -1110,11 +1134,6 @@ class NativeBackend:
             engine_runtime.RuntimeClosed,
         ) as error:
             raise self.refusal() or self._api_error(error) from None
-        if event is None:
-            return None
-        snapshot = self._decode_status_event(event)
-        self._cache_status(snapshot, restarts)
-        return snapshot
 
     def submit(self, job):
         state = None
@@ -1449,6 +1468,8 @@ class NativeBackend:
             self._log({"outcome": "retry", "request_id": call.request_id})
             self._rerun(reruns, unfit)
             return
+        if result is not None and job.finished is not None:
+            job.finished(call.request_id, result)
         if result is not None and result.reason == "cancelled" and job.ended_by:
             result, error = None, job.ended_by
         if shutdown_requested:

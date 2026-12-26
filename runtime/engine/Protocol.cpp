@@ -30,6 +30,7 @@ constexpr uint64_t kStatusRequestFixedBytes = 8;
 constexpr uint64_t kReleaseRequestFixedBytes = 8;
 constexpr uint64_t kGpuShareFixedBytes = 12;
 constexpr uint64_t kImagePixelsFixedBytes = 12;
+constexpr uint64_t kLabRequestFixedBytes = 36;
 constexpr uint64_t kReadyFixedBytes = 21;
 constexpr uint64_t kStartFixedBytes = 27;
 constexpr uint64_t kPromptProgressFixedBytes = 20;
@@ -38,6 +39,7 @@ constexpr uint64_t kMaskRequestFixedBytes = 24;
 constexpr uint64_t kPixelsRequestFixedBytes = 12;
 constexpr uint64_t kDoneFixedBytes = 62;
 constexpr uint64_t kErrorFixedBytes = 27;
+// StatusJson and LabJson: one u64 correlation id.
 constexpr uint64_t kStatusJsonFixedBytes = 8;
 constexpr uint64_t kStartFailedFixedBytes = 26;
 // The most words of a mask response's forced tokens, each a row and a token.
@@ -100,6 +102,8 @@ std::optional<PayloadBounds> payloadBounds(FrameType type,
     return bounded(kReleaseRequestFixedBytes, kReleaseRequestFixedBytes);
   case FrameType::GpuShare:
     return bounded(kGpuShareFixedBytes, kGpuShareFixedBytes);
+  case FrameType::LabRequest:
+    return bounded(kLabRequestFixedBytes, kLabRequestFixedBytes);
   case FrameType::ImagePixels:
     // At most the largest image, or a video's group of such frames.
     return bounded(kImagePixelsFixedBytes + 1,
@@ -599,6 +603,15 @@ validate(const StatusJsonEvent &event, const ProtocolLimits &limits) {
   return std::nullopt;
 }
 
+std::optional<ProtocolIssue>
+validate(const LabJsonEvent &event, const ProtocolLimits &limits) {
+  if (event.json.empty() || event.json.size() > limits.maxStatusJsonBytes) {
+    return invalidEvent(IssueCode::LimitExceeded, 0,
+                        "lab JSON byte count exceeds its safe limit");
+  }
+  return std::nullopt;
+}
+
 Writer encode(const WarmingEvent &event) {
   Writer writer = frameWriter(FrameType::Warming, kWarmingFixedBytes);
   writer.u32(event.stepsDone);
@@ -737,6 +750,13 @@ Writer encode(const StartFailedEvent &event) {
 Writer encode(const StatusJsonEvent &event) {
   Writer writer = frameWriter(FrameType::StatusJson,
                               kStatusJsonFixedBytes + event.json.size());
+  writer.u64(event.correlationId);
+  writer.text(event.json);
+  return writer;
+}
+
+Writer encode(const LabJsonEvent &event) {
+  Writer writer = frameWriter(FrameType::LabJson, kStatusJsonFixedBytes + event.json.size());
   writer.u64(event.correlationId);
   writer.text(event.json);
   return writer;
@@ -950,6 +970,20 @@ ProtocolResult<ClientMessage> decodeGpuShare(const Frame &frame) {
   return success(ClientMessage{share});
 }
 
+ProtocolResult<ClientMessage> decodeLabRequest(const Frame &frame) {
+  Reader reader(frame.payload);
+  LabRequestFrame request;
+  bool whole = reader.u64(request.correlationId) && reader.u32(request.operation);
+  for (uint64_t &argument : request.arguments)
+    whole = whole && reader.u64(argument);
+  if (!whole || reader.remaining()) {
+    return failure<ClientMessage>(
+        makeIssue(FailureClass::ProtocolFatal, IssueCode::InvalidPayloadLength,
+                  0, "lab request payload has an invalid length"));
+  }
+  return success(ClientMessage{request});
+}
+
 std::string_view frameTypeName(FrameType type) {
   switch (type) {
   case FrameType::Request:
@@ -968,6 +1002,8 @@ std::string_view frameTypeName(FrameType type) {
     return "gpu_share";
   case FrameType::ImagePixels:
     return "image_pixels";
+  case FrameType::LabRequest:
+    return "lab_request";
   case FrameType::Ready:
     return "ready";
   case FrameType::PromptProgress:
@@ -984,6 +1020,8 @@ std::string_view frameTypeName(FrameType type) {
     return "error";
   case FrameType::StatusJson:
     return "status_json";
+  case FrameType::LabJson:
+    return "lab_json";
   case FrameType::StartFailed:
     return "start_failed";
   case FrameType::Warming:
@@ -1113,6 +1151,8 @@ ProtocolResult<ClientMessage> decodeFrame(Frame &&frame,
       return decodeGpuShare(frame);
     case FrameType::ImagePixels:
       return decodeImagePixels(std::move(frame.payload));
+    case FrameType::LabRequest:
+      return decodeLabRequest(frame);
     default:
       break;
     }

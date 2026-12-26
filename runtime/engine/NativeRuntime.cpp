@@ -188,6 +188,8 @@ bool NativeRuntime::handle(protocol::ClientMessage &message) {
           return handleGpuShare(typed);
         } else if constexpr (std::is_same_v<T, protocol::ImagePixelsFrame>) {
           return handlePixels(typed);
+        } else if constexpr (std::is_same_v<T, protocol::LabRequestFrame>) {
+          return handleLab(typed);
         } else {
           return handleStatus(typed);
         }
@@ -307,6 +309,23 @@ bool NativeRuntime::handleGpuShare(const protocol::GpuShareFrame &share) {
   if (ready_)
     core_.setGpuShare(share.percent, config_.monotonicMilliseconds());
   return handleStatus(protocol::StatusRequestFrame{share.correlationId});
+}
+
+bool NativeRuntime::handleLab(const protocol::LabRequestFrame &request) {
+  std::string json;
+  try {
+    if (labProvider_)
+      json = labProvider_(request.operation, request.arguments);
+    else
+      json = R"({"error":{"code":"lab_unsupported","message":"this engine serves no lab"}})";
+    if (json.size() > limits_.maxStatusJsonBytes)
+      json = R"({"error":{"code":"lab_too_large","message":"the lab's answer exceeds the frame limit"}})";
+  } catch (...) {
+    json.clear();
+  }
+  if (json.empty())
+    json = R"({"error":{"code":"lab_failed","message":"the lab could not answer"}})";
+  return send(protocol::LabJsonEvent{request.correlationId, std::move(json)});
 }
 
 bool NativeRuntime::handleResponseIssue(protocol::ProtocolIssue issue, LaneOutcome outcome) {

@@ -287,6 +287,7 @@ const std::vector<std::pair<std::string, ClientMessage>> &clientMessages() {
       {"release_request", ReleaseRequestFrame{808}},
       {"stop", StopFrame{91}},
       {"gpu_share", GpuShareFrame{808, 60}},
+      {"lab_request", LabRequestFrame{808, 0x104, {5, 1ULL << 40, 7}}},
   };
   return messages;
 }
@@ -352,6 +353,7 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
                   "stream framing cannot be trusted"}},
       {"status_json",
        StatusJsonEvent{808, "{\n  \"schema_version\": 6, \"ready\": true\n}"}},
+      {"lab_json", LabJsonEvent{808, "{\"mode\":\"counts\"}"}},
   };
   return events;
 }
@@ -1249,6 +1251,8 @@ void testBoundedArbitraryStatusJsonAndFrames() {
   expectEventIssue(test, tooLarge, IssueCode::LimitExceeded, limits);
   expectEventIssue(test, StatusJsonEvent{1, ""}, IssueCode::LimitExceeded,
                    limits);
+  expectEventIssue(test, LabJsonEvent{1, tooLarge.json}, IssueCode::LimitExceeded, limits);
+  expectEventIssue(test, LabJsonEvent{1, ""}, IssueCode::LimitExceeded, limits);
   expectEventIssue(test,
                    StartFailedEvent{StartFailureKind::Internal, {},
                                     std::string(limits.maxErrorStringBytes + 1,

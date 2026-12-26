@@ -174,6 +174,7 @@ def client_messages():
         "release_request": p.ReleaseRequestFrame(808),
         "stop": p.StopFrame(91),
         "gpu_share": p.GpuShareFrame(808, 60),
+        "lab_request": p.LabRequestFrame(808, 0x104, (5, 1 << 40, 7)),
     }
 
 
@@ -296,6 +297,7 @@ def engine_events():
         "status_json": p.StatusJsonEvent(
             808, b'{\n  "schema_version": 6, "ready": true\n}'
         ),
+        "lab_json": p.LabJsonEvent(808, b'{"mode":"counts"}'),
     }
 
 
