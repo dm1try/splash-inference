@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/abi/LatentExperts.h"
+#include "model/DraftList.hpp"
 #include "model/RouteTrace.hpp"
 
 #include <array>
@@ -15,7 +16,7 @@
 
 namespace splash::model {
 
-// A lab request's operations. Each group of 256 is one kind of measurement; 0x200 is free for the next.
+// A lab request's operations. Each group of 256 is one kind of measurement.
 enum class LabOperation : uint32_t {
   // Argument: an ExpertTraceMode. The first one starts the kept list, also with the mode Off.
   SetExpertTrace = 0x101,
@@ -24,17 +25,44 @@ enum class LabOperation : uint32_t {
   // Arguments: the request's id, then the first of its output tokens to list and how many; none for its counters.
   RequestExperts = 0x104,
   ResetExpertTotals = 0x105,
+  DraftTotals = 0x201,
+  // Argument: the request's id.
+  RequestDrafts = 0x202,
+};
+
+// Where a step's draft came from: the target's own draft head, a copy of earlier text, or an external draft model.
+enum class DraftSource : uint8_t { Head, Lookup, Model };
+// Stopped: the model's token ended the reply or its thinking, which ends a check also where the draft had it right.
+enum class DraftEnd : uint8_t { AllAccepted, Rejected, Stopped, Failed };
+
+// How the check of one step's draft ended. `stops`: whether the model's token at the first place not accepted ends the
+// reply or its thinking.
+constexpr DraftEnd draftEnd(bool failed, bool finished, uint32_t drafted, uint32_t accepted, bool stops) noexcept {
+  if (failed) return DraftEnd::Failed;
+  if (finished) return DraftEnd::Stopped;
+  if (accepted == drafted) return DraftEnd::AllAccepted;
+  return stops ? DraftEnd::Stopped : DraftEnd::Rejected;
+}
+
+struct DraftCheck final {
+  DraftSource source = DraftSource::Head;
+  DraftEnd end = DraftEnd::AllAccepted;
+  uint32_t drafted = 0, accepted = 0;
+  // Of a reject of the head's own draft: the head had no row for the model's token.
+  bool outsideList = false;
 };
 
 // Tokens: the counts, and each output token's own picks.
 enum class ExpertTraceMode : uint32_t { Off = 0, Counts = 1, Tokens = 2 };
 
-// What the lab knows of the model's requests: which finished last, and, while expert tracing is on, how
-// often each routed layer picked each expert and the share of the router's weight it gave. Empty until the first lab
-// request, and never a reason for a request to fail. Its answers are JSON (docs/lab.md).
+// What the lab knows of the model's requests: which finished last, how the checks of their drafts ended, and, while
+// expert tracing is on, how often each routed layer picked each expert and the share of the router's weight it gave.
+// Empty until the first lab request, and never a reason for a request to fail. Its answers are JSON (docs/lab.md).
 class Lab final {
 public:
   static constexpr size_t keptRequests = 64;
+  // The most tokens of one draft.
+  static constexpr uint32_t draftPlaces = 7;
   // Of all requests' tokens, 1,124 bytes each on 28 layers. The requests that ended first lose theirs first.
   static constexpr size_t tokenBytes = 64'000'000;
   // About 3.5 KB of JSON a token keep a page below the frame's 32 MiB.
@@ -61,9 +89,21 @@ public:
       tokens = tokens.subspan(part.rows);
     });
   }
+  // One step's draft of the request, checked.
+  void check(uint64_t id, const DraftCheck &check) noexcept;
   void end(uint64_t id) noexcept;
+  void describeDraftList(std::optional<DraftListInfo> list) noexcept { draftList_ = list; }
 
 private:
+  // The checks of one source's drafts, by how they ended and, but for a failure, by a place in the draft, from 1.
+  struct DraftUse final {
+    using Places = std::array<uint64_t, draftPlaces>;
+    uint64_t checks = 0, drafted = 0, accepted = 0, failed = 0;
+    // By the last place of the draft; then by the first not accepted, and those rejects at a token outside the list.
+    Places allAccepted{}, rejected{}, stopped{}, outsideList{};
+  };
+  // By DraftSource.
+  using Drafts = std::array<DraftUse, 3>;
   // By layer, then expert.
   struct Use final {
     explicit Use(uint32_t layers) : counts(size_t{layers} * LATENT_EXPERTS), share(counts.size()) {}
@@ -95,11 +135,14 @@ private:
     // None but in the mode Tokens.
     std::optional<Tokens> tokens;
     bool inTotals = true;
+    Drafts drafts{};
   };
 
   [[nodiscard]] std::string setMode(uint64_t mode, const TraceSwitch &trace);
   [[nodiscard]] std::string totals() const;
   [[nodiscard]] std::string kept() const;
+  [[nodiscard]] std::string draftTotals() const;
+  [[nodiscard]] std::string requestDrafts(uint64_t id) const;
   [[nodiscard]] std::string request(uint64_t id, uint64_t from, uint64_t count) const;
   void appendTokens(std::string &out, const Request &request, uint64_t from, uint64_t count) const;
   // The rows from `first` on, the request's next output tokens.
@@ -114,6 +157,8 @@ private:
   std::unordered_map<uint64_t, Request> running_;
   std::deque<Request> kept_;
   Experts totals_;
+  Drafts draftTotals_{};
+  std::optional<DraftListInfo> draftList_;
 };
 
 } // namespace splash::model

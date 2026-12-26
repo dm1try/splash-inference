@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace splash::model {
@@ -167,6 +169,29 @@ void Lab::count(uint64_t id, const RoutedRows &rows, std::span<const uint32_t> t
   }
 }
 
+void Lab::check(uint64_t id, const DraftCheck &check) noexcept {
+  if (!keeping_ || !check.drafted || check.drafted > draftPlaces || check.accepted > check.drafted) return;
+  const auto add = [&](Drafts &drafts) {
+    DraftUse &use = drafts[static_cast<size_t>(check.source)];
+    ++use.checks;
+    use.drafted += check.drafted;
+    use.accepted += check.accepted;
+    // A check that is not all accepted ended before its last place.
+    const size_t place = std::min(check.accepted, check.drafted - 1);
+    switch (check.end) {
+      case DraftEnd::AllAccepted: ++use.allAccepted[check.drafted - 1]; break;
+      case DraftEnd::Rejected:
+        ++use.rejected[place];
+        use.outsideList[place] += check.outsideList;
+        break;
+      case DraftEnd::Stopped: ++use.stopped[place]; break;
+      case DraftEnd::Failed: ++use.failed; break;
+    }
+  };
+  add(draftTotals_);
+  if (const auto found = running_.find(id); found != running_.end()) add(found->second.drafts);
+}
+
 void Lab::end(uint64_t id) noexcept {
   const auto found = running_.find(id);
   if (found == running_.end()) return;
@@ -194,6 +219,8 @@ std::string Lab::answer(uint32_t operation, const Arguments &arguments, const Tr
       // The totals hold whole requests: one that runs now is left out of them.
       for (auto &[id, running] : running_) running.inTotals = false;
       return opened(mode_) + '}';
+    case LabOperation::DraftTotals: return draftTotals();
+    case LabOperation::RequestDrafts: return requestDrafts(arguments[0]);
   }
   return error("lab_unsupported", "this engine has no such lab operation");
 }
@@ -311,6 +338,58 @@ std::string Lab::request(uint64_t id, uint64_t from, uint64_t count) const {
   } else if (found->experts) useFields(out, *found->experts);
   else out += ",\"prompt\":null,\"generated\":null";
   return out + '}';
+}
+
+namespace {
+
+template <class Drafts> std::string draftFields(const Drafts &drafts) {
+  std::string out = "\"drafts\":{";
+  constexpr std::array<std::string_view, 3> sources = {"head", "lookup", "model"};
+  static_assert(sources.size() == std::tuple_size_v<Drafts>);
+  for (size_t i = 0; i < sources.size(); ++i) {
+    const auto &use = drafts[i];
+    out.append(i ? ",\"" : "\"").append(sources[i]).append("\":{\"checks\":");
+    append(out, use.checks);
+    field(out, "drafted", use.drafted);
+    field(out, "accepted", use.accepted);
+    for (const auto &[name, places] : {std::pair{"all_accepted", &use.allAccepted}, std::pair{"rejected", &use.rejected},
+                                       std::pair{"rejected_outside_list", &use.outsideList},
+                                       std::pair{"stopped", &use.stopped}}) {
+      out.append(",\"").append(name).append("\":[");
+      for (size_t place = 0; place < places->size(); ++place) {
+        if (place) out += ',';
+        append(out, (*places)[place]);
+      }
+      out += ']';
+    }
+    field(out, "failed", use.failed);
+    out += '}';
+  }
+  return out + '}';
+}
+
+} // namespace
+
+std::string Lab::draftTotals() const {
+  std::string out = "{\"draft_list\":";
+  if (draftList_) {
+    out += "{\"rows\":";
+    append(out, uint64_t{draftList_->rows});
+    field(out, "changed", draftList_->changed);
+    // As text: a JSON number holds 53 bits.
+    char hash[17];
+    std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(draftList_->hash));
+    out.append(",\"hash\":\"").append(hash).append("\"");
+    field(out, "ring_rows", draftList_->ringRows);
+    out += "},";
+  } else out += "null,";
+  return out + draftFields(draftTotals_) + '}';
+}
+
+std::string Lab::requestDrafts(uint64_t id) const {
+  const auto found = std::ranges::find(kept_, id, &Request::id);
+  if (found == kept_.end()) return error("request_not_kept", "the engine no longer keeps this request, or never did");
+  return '{' + draftFields(found->drafts) + '}';
 }
 
 } // namespace splash::model

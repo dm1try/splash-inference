@@ -227,7 +227,7 @@ void refusals() {
           "a refused trace is not told");
   require(has(b.ask(LabOperation::KeptRequests), "\"mode\":\"off\""), "a refused trace is on");
   require(has(b.ask(LabOperation::SetExpertTrace, 9), "lab_unsupported"), "an unknown mode is taken");
-  require(has(b.ask(static_cast<LabOperation>(0x201)), "lab_unsupported"), "an unknown operation is taken");
+  require(has(b.ask(static_cast<LabOperation>(0x301)), "lab_unsupported"), "an unknown operation is taken");
 }
 
 // Logits that are not finite pick no expert: the kernels then write LATENT_EXPERTS and weights that are no numbers.
@@ -342,6 +342,69 @@ void aPageFitsAFrame() {
   require(page.size() < 16'000'000, "the largest page has " + std::to_string(page.size()) + " bytes");
 }
 
+void theEndOfACheck() {
+  using enum splash::model::DraftEnd;
+  using splash::model::draftEnd;
+  // As each branch of the decode step leaves its result: failed, finished, drafted, accepted, and whether the model's
+  // own token stops the reply or its thinking.
+  require(draftEnd(false, false, 3, 3, false) == AllAccepted, "a whole draft");
+  // The token after a whole draft is no part of its check.
+  require(draftEnd(false, false, 3, 3, true) == AllAccepted, "a stop after a whole draft");
+  for (uint32_t accepted = 0; accepted < 3; ++accepted) {
+    require(draftEnd(false, false, 3, accepted, false) == Rejected, "a reject");
+    require(draftEnd(false, false, 3, accepted, true) == Stopped, "the thinking's end");
+    require(draftEnd(false, true, 3, accepted, false) == Stopped, "the reply's end");
+    require(draftEnd(true, false, 3, accepted, false) == Failed, "a failure");
+  }
+  require(draftEnd(true, false, 3, 3, false) == Failed, "a failure after a whole draft");
+}
+
+void draftsAreCountedByPlace() {
+  using enum splash::model::DraftEnd;
+  using splash::model::DraftSource;
+  Bench b;
+  const auto drafts = [&](uint64_t id) { return b.ask(LabOperation::RequestDrafts, id); };
+  // Nothing is counted before the lab is asked.
+  b.lab.begin(1, 1);
+  b.lab.check(1, {.end = AllAccepted, .drafted = 1, .accepted = 1});
+  b.lab.end(1);
+  b.mode(ExpertTraceMode::Off);
+  b.lab.begin(2, 1);
+  b.lab.begin(3, 1);
+  b.lab.check(2, {.end = AllAccepted, .drafted = 3, .accepted = 3});
+  b.lab.check(2, {.end = AllAccepted, .drafted = 1, .accepted = 1});
+  b.lab.check(2, {.end = Rejected, .drafted = 3, .accepted = 0, .outsideList = true});
+  b.lab.check(2, {.end = Rejected, .drafted = 3, .accepted = 0});
+  b.lab.check(2, {.end = Rejected, .drafted = 3, .accepted = 2, .outsideList = true});
+  b.lab.check(2, {.end = Stopped, .drafted = 2, .accepted = 1});
+  b.lab.check(2, {.end = Failed, .drafted = 2, .accepted = 1});
+  b.lab.check(2, {.source = DraftSource::Lookup, .end = Rejected, .drafted = 7, .accepted = 6});
+  b.lab.check(3, {.source = DraftSource::Model, .end = AllAccepted, .drafted = 7, .accepted = 7});
+  // What no draft can be.
+  b.lab.check(3, {.end = AllAccepted, .drafted = 0, .accepted = 0});
+  b.lab.check(3, {.end = AllAccepted, .drafted = 8, .accepted = 8});
+  b.lab.end(2);
+  b.lab.end(3);
+  const std::string none = "\"all_accepted\":[0,0,0,0,0,0,0],\"rejected\":[0,0,0,0,0,0,0],"
+                           "\"rejected_outside_list\":[0,0,0,0,0,0,0],\"stopped\":[0,0,0,0,0,0,0],\"failed\":0}";
+  const std::string head = "\"drafts\":{\"head\":{\"checks\":7,\"drafted\":17,\"accepted\":8,"
+                           "\"all_accepted\":[1,0,1,0,0,0,0],\"rejected\":[2,0,1,0,0,0,0],"
+                           "\"rejected_outside_list\":[1,0,1,0,0,0,0],\"stopped\":[0,1,0,0,0,0,0],\"failed\":1}";
+  const std::string lookup = ",\"lookup\":{\"checks\":1,\"drafted\":7,\"accepted\":6,"
+                             "\"all_accepted\":[0,0,0,0,0,0,0],\"rejected\":[0,0,0,0,0,0,1],"
+                             "\"rejected_outside_list\":[0,0,0,0,0,0,0],\"stopped\":[0,0,0,0,0,0,0],\"failed\":0}";
+  require(drafts(2) == "{" + head + lookup + ",\"model\":{\"checks\":0,\"drafted\":0,\"accepted\":0," + none + "}}",
+          "wrong drafts: " + drafts(2));
+  require(has(b.ask(LabOperation::DraftTotals), "{\"draft_list\":null," + head + lookup), "wrong totals");
+  require(has(b.ask(LabOperation::DraftTotals), "\"model\":{\"checks\":1,\"drafted\":7,\"accepted\":7,"),
+          "the totals miss a request");
+  require(has(drafts(1), "\"code\":\"request_not_kept\""), "a request from before the lab is kept");
+  b.lab.describeDraftList(splash::model::DraftListInfo(std::vector<uint32_t>{0, 7}));
+  require(has(b.ask(LabOperation::DraftTotals), "{\"draft_list\":{\"rows\":2,\"changed\":1,\"hash\":\"") &&
+              has(b.ask(LabOperation::DraftTotals), "\",\"ring_rows\":" + std::to_string(TEXT_PROXY_CTX_ROWS) + "},"),
+          "the draft list is not described");
+}
+
 } // namespace
 
 int main() {
@@ -356,6 +419,8 @@ int main() {
     tokensAreTheOutputs();
     tokensHaveABudget();
     aPageFitsAFrame();
+    theEndOfACheck();
+    draftsAreCountedByPlace();
   } catch (const std::exception &error) {
     std::cerr << "lab_test: FAIL: " << error.what() << '\n';
     return 1;

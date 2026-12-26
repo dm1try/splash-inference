@@ -34,6 +34,8 @@ class Operation(IntEnum):
     KEPT_REQUESTS = 0x103
     REQUEST_EXPERTS = 0x104
     RESET_EXPERT_TOTALS = 0x105
+    DRAFT_TOTALS = 0x201
+    REQUEST_DRAFTS = 0x202
 
 
 # The values must match the engine's (ExpertTraceMode).
@@ -89,12 +91,14 @@ class Lab:
         self.mode = mode
         # Where the totals begin: the engine's start, or the last reset.
         self.since = 0.0
+        # Where the draft counts begin, which no reset ends.
+        self.started = 0.0
         self.backend.relaunched = self.attach
         self.attach()
 
     def attach(self):
         """Tell a fresh engine the mode. The lab only observes, so its failure is one console line."""
-        self.since = time.time()
+        self.since = self.started = time.time()
         try:
             answer = json_codec.loads(
                 self.backend.runtime.lab(
@@ -190,6 +194,24 @@ class Lab:
             },
         )
 
+    def drafts(self):
+        return {
+            "build": self.build,
+            "since": self.started,
+            **self.ask(Operation.DRAFT_TOTALS),
+        }
+
+    def request_drafts(self, reply_id, session):
+        """How the checks of one request's drafts ended; null where the engine kept none."""
+        engine_id, entry = self._find(reply_id, session)
+        try:
+            drafts = self.ask(Operation.REQUEST_DRAFTS, engine_id)["drafts"]
+        except APIError as error:
+            if error.code != "request_not_kept":
+                raise
+            drafts = None
+        return {"build": self.build, "request": entry, "drafts": drafts}
+
     def _find(self, reply_id, session):
         with self.lock:
             for engine_id, entry in reversed(self.kept):
@@ -263,12 +285,21 @@ def _page(tokens):
     return first, count
 
 
-def _post_usage(lab, body):
-    reply_id, session, tokens = _fields(body, "request", "session", "tokens")
+def _named(reply_id, session):
     if not isinstance(reply_id, str):
         raise APIError(400, 'request must be a reply\'s id or "latest"')
     if session is not None and not isinstance(session, str):
         raise APIError(400, "session must be a string")
+    return reply_id, session
+
+
+def _post_drafts(lab, body):
+    return lab.request_drafts(*_named(*_fields(body, "request", "session")))
+
+
+def _post_usage(lab, body):
+    reply_id, session, tokens = _fields(body, "request", "session", "tokens")
+    _named(reply_id, session)
     return lab.request(reply_id, session, None if tokens is None else _page(tokens))
 
 
@@ -285,4 +316,6 @@ ROUTES = {
     ("GET", "/v1/lab/experts/usage"): _served(lambda lab, body: lab.totals()),
     ("POST", "/v1/lab/experts/usage"): _served(_post_usage),
     ("POST", "/v1/lab/experts/reset"): _served(_post_reset),
+    ("GET", "/v1/lab/drafts/usage"): _served(lambda lab, body: lab.drafts()),
+    ("POST", "/v1/lab/drafts/usage"): _served(_post_drafts),
 }

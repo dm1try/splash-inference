@@ -1,4 +1,4 @@
-"""/v1/lab/experts over HTTP, with a fake engine: the switch, the modes, the requests that ended last
+"""/v1/lab over HTTP, with a fake engine: the switch, the modes, the requests that ended last
 by their replies' ids, and what a relaunch and a refusal leave."""
 
 import json
@@ -23,6 +23,8 @@ from server.lab import Operation
 
 BUILD = {"model": "test-model", "weights": "model.gguf", "weights_bytes": 7}
 USE = {"counts": [[1, 2]], "share": [[0.25, 0.75]]}
+DRAFTS = {"head": {"checks": 2, "drafted": 5, "accepted": 3}}
+DRAFT_LIST = {"rows": 4, "changed": 1, "hash": "00ff", "ring_rows": 2}
 ROWS = {"prompt_rows": 3, "generated_rows": 1, "replayed_rows": 0}
 
 
@@ -67,6 +69,12 @@ class LabEngine(RecoveringRuntime):
         mode = {"mode": list(lab_api.MODES)[self.mode]}
         if operation == Operation.KEPT_REQUESTS:
             return {**mode, "requests": [self.entry(each) for each in self.counted]}
+        if operation == Operation.DRAFT_TOTALS:
+            return {"draft_list": DRAFT_LIST, "drafts": DRAFTS}
+        if operation == Operation.REQUEST_DRAFTS:
+            if arguments[0] not in self.counted:
+                return {"error": {"code": "request_not_kept", "message": "gone"}}
+            return {"drafts": DRAFTS}
         if operation == Operation.EXPERT_TOTALS:
             return {**mode, "requests": 1, **ROWS, "prompt": USE, "generated": USE}
         if operation == Operation.REQUEST_EXPERTS:
@@ -96,8 +104,8 @@ class LabExpertsTests(HarnessTestCase):
         harness.server.lab = lab_api.Lab(harness.backend, BUILD, mode)
         return harness, runtime
 
-    def ask(self, harness, method, path, body=None):
-        status, _, payload = harness.request(method, f"/v1/lab/experts/{path}", body)
+    def ask(self, harness, method, path, body=None, group="experts"):
+        status, _, payload = harness.request(method, f"/v1/lab/{group}/{path}", body)
         return status, json.loads(payload)
 
     def reply(self, harness, session=None, path="/v1/chat/completions", body=None):
@@ -294,6 +302,45 @@ class LabExpertsTests(HarnessTestCase):
         self.assertGreater(after["since"], before["since"])
         self.assertEqual(runtime.asked[-1][0], Operation.RESET_EXPERT_TOTALS)
         self.assertEqual(self.ask(harness, "POST", "reset", {"a": 1})[0], 400)
+
+    def test_the_drafts_are_counted_with_the_trace_off(self):
+        harness, runtime = self.serve()
+        reply = self.reply(harness, "a")
+        status, totals = self.ask(harness, "GET", "usage", group="drafts")
+        self.assertEqual(status, 200)
+        since = totals.pop("since")
+        self.assertEqual(
+            totals, {"build": BUILD, "draft_list": DRAFT_LIST, "drafts": DRAFTS}
+        )
+        # A reset is of the expert totals alone.
+        self.ask(harness, "POST", "reset", {})
+        self.assertEqual(
+            self.ask(harness, "GET", "usage", group="drafts")[1]["since"], since
+        )
+        for body in ({"request": reply}, {"request": "latest", "session": "a"}):
+            with self.subTest(body=body):
+                status, answer = self.ask(
+                    harness, "POST", "usage", body, group="drafts"
+                )
+                self.assertEqual(
+                    (status, answer["request"]["id"], answer["drafts"]),
+                    (200, reply, DRAFTS),
+                )
+                self.assertEqual(runtime.asked[-1][0], Operation.REQUEST_DRAFTS)
+        runtime.counted = {}
+        status, answer = self.ask(
+            harness, "POST", "usage", {"request": reply}, group="drafts"
+        )
+        self.assertEqual((status, answer["drafts"]), (200, None))
+        for body, expected in (
+            ({"request": "chatcmpl-no"}, 404),
+            ({}, 400),
+            ({"request": reply, "session": 1}, 400),
+            ({"request": reply, "tokens": {}}, 400),
+        ):
+            with self.subTest(body=body):
+                status, _ = self.ask(harness, "POST", "usage", body, group="drafts")
+                self.assertEqual(status, expected)
 
     def test_a_relaunched_engine_gets_the_mode_before_a_parked_request(self):
         parked = Plan([[4]], block=True)

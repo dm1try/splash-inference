@@ -1,7 +1,8 @@
 # Lab
 
-The lab says what the model did inside while it served: today, which experts
-NemoChonk's routed layers picked. It only observes. Replies, `/status` and the
+The lab says what the model did inside while it served: which experts
+NemoChonk's routed layers picked, and how the checks of its drafts ended. It only
+observes, but for a [draft list](#a-draft-list) that you give it. Replies, `/status` and the
 server's flags stay as they are, and a lab that fails answers an error while the
 engine serves on.
 
@@ -9,6 +10,8 @@ engine serves on.
 - [Calls](#calls)
 - [Fields](#fields)
 - [What is counted](#what-is-counted)
+- [Drafts](#drafts)
+- [A draft list](#a-draft-list)
 - [Limits and cost](#limits-and-cost)
 
 ## Switch it on
@@ -19,6 +22,7 @@ The switch is in the server's environment:
 | --- | --- |
 | `SPLASH_LAB=1` | Serves the calls below. Without it, or with another value, each answers `404`, and the engine keeps and measures nothing |
 | `SPLASH_LAB_EXPERT_TRACE` | The expert trace's mode at the start: `off` (the default), `counts` or `tokens`. Another value is reported on the console and means `off` |
+| `SPLASH_LAB_DRAFT_LIST` | A file with the tokens the built-in draft head can propose ([A draft list](#a-draft-list)) |
 
 The mode holds for every engine a restart starts after it.
 
@@ -36,6 +40,8 @@ the server ignores query strings; an unknown field is a `400`.
 | The same with `"tokens": {"from": 0, "count": 500}` | A page of that request's output tokens in place of its counters. `from` is 0 by default, `count` 2,000, which is also the most |
 | `GET /v1/lab/experts/usage` | The totals |
 | `POST /v1/lab/experts/reset` with `{}` | Sets the totals to zero. A request that runs then is left out of them; kept requests stay |
+| `GET /v1/lab/drafts/usage` | How the checks of all drafts ended since the engine started ([Drafts](#drafts)) |
+| `POST /v1/lab/drafts/usage` with `{"request": "<reply id>"}` | The same of one kept request, named as for the experts |
 
 ```sh
 curl -s localhost:8000/v1/lab/experts/usage \
@@ -55,7 +61,7 @@ Errors have the API's shape, with these codes:
 
 ## Fields
 
-Every answer names the build and the mode:
+Every answer on experts names the build and the mode:
 
 | Field | Meaning |
 | --- | --- |
@@ -113,6 +119,54 @@ the rows.
 - **Replayed rows** ran again because the request lost its place and came back.
   They are in no other count.
 - Not counted: the draft head's own experts, and the warm-up.
+
+## Drafts
+
+A decode step drafts tokens, and the model checks them in the same step: it keeps
+the first ones that are its own and drops the rest. With the lab on every check
+is counted, whatever the trace's mode.
+
+The totals have `build`, `since` (the engine's last start), `draft_list` and
+`drafts`; one request's answer has `build`, `request` and `drafts`, which is
+`null` where the engine has been restarted since.
+
+`draft_list` says what the built-in draft head can propose, `null` where the
+server runs without that head: `rows` (its base tokens), `changed` (how many
+rows hold another token than their own number), `hash` (FNV-1a in 64 bits over
+the rows' tokens in order, each as 4 bytes, the lowest first) and `ring_rows` (how
+many other recent tokens it can propose too).
+
+`drafts` has `head` (the built-in draft head), `lookup` (copies of earlier text)
+and `model` (an external draft model), each with:
+
+| Field | Meaning |
+| --- | --- |
+| `checks` | The drafts checked. A step without a draft has none |
+| `drafted`, `accepted` | Their tokens, as in the reply's `timings.draft_n` and `draft_n_accepted` for a request that ended normally |
+| `all_accepted` | 7 numbers: the drafts accepted whole, by their length from 1 |
+| `rejected` | 7 numbers: the drafts whose first wrong token was at place 1 to 7 |
+| `rejected_outside_list` | Those of `rejected` where the built-in head could not have proposed the model's token: it had no row for it. Zeros for `lookup` and `model` |
+| `stopped` | 7 numbers: the drafts whose check ended at place 1 to 7 as the model's token ended the reply or its thinking there. That is no reject: the draft may have been right |
+| `failed` | The checks without a usable result, whose requests failed |
+
+## A draft list
+
+The built-in draft head can propose 32,768 base tokens, the ids below that, and a
+ring of the last 512 others the engine saw. `SPLASH_LAB_DRAFT_LIST` names a file
+with other base tokens. The engine reads it at each start, only with
+`SPLASH_LAB=1`. A list changes how many drafts are right, not the model's own
+choice of a token.
+
+The file has 32,768 lines, a token id each; line r is the token of row r, from 0.
+Every id is below the vocabulary's size and listed once, and the first 1,000 rows
+hold their own number, as they are the control tokens. The head passes on only the
+best 4 of every 32 neighbouring rows, so tokens you keep should keep their rows.
+With a file that breaks a rule, or that it cannot read, the engine does not start
+and says why. So it does where it has no use for a list, as with an external
+draft model. One line on the console tells the list's changes and hash.
+
+`make BUILD=build/ring4096 DRAFT_RING_ROWS=4096` builds an engine with a ring of
+4,096 tokens, the largest, in a folder of its own.
 
 ## Limits and cost
 

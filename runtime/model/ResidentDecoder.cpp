@@ -573,6 +573,8 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
              prefillGroupChunks(context, expertStreaming.memoryBytes != 0), int8Activations),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
+  static_assert(NemoChonk::maxExternalProposals <= Lab::draftPlaces && NemoChonk::predictionDepth <= Lab::draftPlaces);
+  lab_.describeDraftList(model_.draftList());
   if (model_.hasPredictor() && !model_.hasExternalDraft()) {
     costLine_.emplace(lanes_, kStepClasses);
     rowCosts_.emplace(lanes_);
@@ -1090,6 +1092,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         const uint32_t verifyLimit = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
         r.draftedTokens = verifyLimit;
         bool copyBonusLogits = true;
+        // A rejecting token that the next step samples again, so that it is not pending.
+        std::optional<uint32_t> resampled;
         if (e.gpuArgmax) {
           copyBonusLogits = false;
           uint32_t j = 0;
@@ -1167,11 +1171,25 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               r.finished = true;
               break;
             }
-            if (*next != model_.proposal(j, e.lane)) break;
+            if (*next != model_.proposal(j, e.lane)) {
+              resampled = next;
+              break;
+            }
             s.accept(*next, r);
             ++r.acceptedDraftTokens;
           }
         }
+        const std::optional<uint32_t> own = resampled ? resampled : s.pendingToken;
+        const DraftEnd end = draftEnd(!r.failure.empty(), r.finished, verifyLimit, r.acceptedDraftTokens,
+                                      own && (*own == kEnd || s.stopsThinking(*own)));
+        const DraftSource source =
+            e.isLookup ? DraftSource::Lookup : e.isDFlash ? DraftSource::Model : DraftSource::Head;
+        lab_.check(e.requestId,
+                   {.source = source,
+                    .end = end,
+                    .drafted = verifyLimit,
+                    .accepted = r.acceptedDraftTokens,
+                    .outsideList = source == DraftSource::Head && own && !model_.canDraft(*own)});
         if (!e.isLookup && r.failure.empty() && !r.finished) {
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);
           if (rowCosts_ && !e.isDFlash) rowCosts_->noteAcceptance(verifyLimit, r.acceptedDraftTokens);
