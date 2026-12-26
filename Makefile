@@ -61,10 +61,14 @@ KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 # macOS 26.2 or newer, and MPP chooses its code path by this target.
 MACOS_MIN_VERSION := 26.4
 MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+# The rows of NemoChonk's ring of recent draft tokens where not the 512 of metal/abi/LatentExperts.h: up to 4096. Give
+# such a build a BUILD of its own, as in make BUILD=build/ring4096 DRAFT_RING_ROWS=4096.
+DRAFT_RING_ROWS ?=
+DRAFT_RING_FLAG := $(if $(DRAFT_RING_ROWS),-DTEXT_PROXY_CTX_ROWS=$(DRAFT_RING_ROWS)u)
 PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
+	$(MACOS_TARGET_FLAG) $(DRAFT_RING_FLAG)
 ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
-	$(MACOS_TARGET_FLAG)
+	$(MACOS_TARGET_FLAG) $(DRAFT_RING_FLAG)
 ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
 LIB := $(BUILD)/splash.metallib
 # The spin of awake host steps reaches a memory scope through Metal's internals
@@ -299,6 +303,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/DiskSpace.cpp \
 	runtime/engine/StateCache.cpp \
 	runtime/model/DraftContextPlan.cpp \
+	runtime/model/DraftList.cpp \
 	runtime/model/Lab.cpp \
 	runtime/engine/Protocol.cpp \
 	runtime/engine/NativeRuntime.cpp \

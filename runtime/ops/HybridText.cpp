@@ -1134,6 +1134,9 @@ void HybridText::proposeBatch(CommandGraph &graph, const DraftHeadMatrix &head, 
   graph.add("prediction_argmax_pairs", {values, indices, idsOut}, TextArgmaxReduceParams{groups, rows}, {1, rows, 1});
 }
 
+// text_proxy_select_top64 reads the four candidates of each tile in 9 strides of its 512 threads.
+static_assert(TEXT_PROXY_TILES * 4u <= 9u * 512u && TEXT_PROXY_CTX_ROWS % TEXT_PROXY_TILE_ROWS == 0u);
+
 void HybridText::packProxyRows(CommandGraph &graph, const TextMatrix &head, const ProxyDraftHead &proxy,
                                const MetalBuffer &pairs, uint32_t count, bool sequential, uint32_t baseRow) const {
   if (!count || head.inputs != WIDE_WIDTH || !proxy.capacityRows || proxy.capacityRows % TEXT_PROXY_TILE_ROWS != 0)

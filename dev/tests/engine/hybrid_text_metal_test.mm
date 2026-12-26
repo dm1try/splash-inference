@@ -8,6 +8,7 @@
 #include "metal/abi/DeltaProduct.h"
 #include "metal/abi/LatentExperts.h"
 #include "model/DFlashDraft.hpp"
+#include "model/DraftList.hpp"
 #include "model/GgufLowBit.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/LatentExpertStore.hpp"
@@ -3534,6 +3535,50 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(found && std::abs(sum - 1.0) < 1e-4, "proxy sampled distribution not normalized");
     }
 
+    // A list packed over them leaves the same rows as a pack of its tokens alone, and the others as they were.
+    {
+      std::vector<uint32_t> tokens(kBaseRows);
+      std::iota(tokens.begin(), tokens.end(), 0u);
+      for (uint32_t row = 1003u; row < kBaseRows; row += 7u) tokens[row] = row + kBaseRows;
+      const auto rowsOf = [&](bool overDefault) {
+        splash::ops::ProxyDraftHead own{sharedBuffer(backend, proxy.codes.sizeBytes()),
+                                        sharedBuffer(backend, proxy.scales.sizeBytes()),
+                                        sharedBuffer(backend, proxy.dv2v.sizeBytes()), kCapRows, kBaseRows};
+        std::memset(own.codes.contents(), 0, own.codes.sizeBytes());
+        std::memset(own.scales.contents(), 0, own.scales.sizeBytes());
+        std::fill_n(static_cast<uint32_t *>(own.dv2v.contents()), kCapRows, UINT32_MAX);
+        if (overDefault) {
+          CommandGraph g;
+          ht.packProxyRows(g, head, own, pairs, kBaseRows, true, 0u);
+          static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+          // More changed rows than the 64 pairs hold.
+          splash::model::packDraftList(backend, ht, head, own, pairs, tokens);
+        } else {
+          const auto all = sharedBuffer(backend, uint64_t{kBaseRows} * 8u);
+          auto *pair = static_cast<uint32_t *>(all.contents());
+          for (uint32_t row = 0; row < kBaseRows; ++row) pair[2 * row] = row, pair[2 * row + 1] = tokens[row];
+          CommandGraph g;
+          ht.packProxyRows(g, head, own, all, kBaseRows, false, 0u);
+          static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+        }
+        return own;
+      };
+      const auto listed = rowsOf(true), fresh = rowsOf(false);
+      const auto same = [](const MetalBuffer &a, const MetalBuffer &b) {
+        return !std::memcmp(a.contents(), b.contents(), a.sizeBytes());
+      };
+      require(same(listed.dv2v, fresh.dv2v) && same(listed.codes, fresh.codes) && same(listed.scales, fresh.scales),
+              "a draft list packed over the default is not a pack of its tokens");
+      const auto *dv = static_cast<const uint32_t *>(listed.dv2v.contents());
+      require(dv[1003] == 1003u + kBaseRows && dv[1004] == 1004u && dv[kBaseRows] == UINT32_MAX,
+              "a draft list holds other rows");
+      require(std::set<uint32_t>(dv, dv + kBaseRows).size() == kBaseRows, "a token has two rows");
+      constexpr size_t kTileCodes = size_t{TEXT_PROXY_GPS} * TEXT_PROXY_TILE_ROWS * 16u;
+      // The control tokens' tiles are the default's to the byte.
+      require(!std::memcmp(listed.codes.contents(), proxy.codes.contents(), 31u * kTileCodes),
+              "a draft list changed the rows of the default");
+    }
+
     // Now allow kEnd on row 0 and dynamically pack rare token 3500 into slot 2048.
     auto *pairPtr = static_cast<uint32_t *>(pairs.contents());
     pairPtr[0] = kBaseRows;
@@ -3551,6 +3596,27 @@ void proxyDraftHeadAndFusedRoutes(MetalBackend &backend) {
       require(ids[2] == 3500u, "proxy row 2 missed dynamically packed rare token");
     }
   }
+
+  // With every row of the build's ring in use, the last one is still found: the selection reads all tiles' candidates.
+  splash::ops::ProxyDraftHead full{
+      sharedBuffer(backend, uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u),
+      sharedBuffer(backend, uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u),
+      sharedBuffer(backend, uint64_t{TEXT_PROXY_TOTAL_ROWS} * 4u), TEXT_PROXY_TOTAL_ROWS, TEXT_PROXY_TOTAL_ROWS};
+  const auto pairs = sharedBuffer(backend, uint64_t{TEXT_PROXY_TOTAL_ROWS} * 8u);
+  auto *pair = static_cast<uint32_t *>(pairs.contents());
+  for (uint32_t row = 0; row < TEXT_PROXY_TOTAL_ROWS; ++row) pair[2 * row] = row, pair[2 * row + 1] = 2000u + row % 1000u;
+  pair[2 * TEXT_PROXY_TOTAL_ROWS - 1] = 3500u;
+  const auto rowParams = sharedBuffer(backend, 4u * sizeof(TextDraftRowParams));
+  for (uint32_t r = 0; r < 4u; ++r)
+    static_cast<TextDraftRowParams *>(rowParams.contents())[r] =
+        TextDraftRowParams{TEXT_ALLOW_MASKED, 0.0f, 0u, 0u, 0u, {0u, 0u, 0u}};
+  const auto idsOut = sharedBuffer(backend, 4u * 4u);
+  const auto distOut = sharedBuffer(backend, 4u * sizeof(TextProxySampleDist));
+  CommandGraph g;
+  ht.packProxyRows(g, heads[0], full, pairs, TEXT_PROXY_TOTAL_ROWS, false, 0u);
+  ht.proposeProxy(g, heads[0], full, xBuf, rowParams, idsOut, distOut, 4u);
+  static_cast<void>(backend.submitCommandAsync(g.dispatches()).wait());
+  require(static_cast<const uint32_t *>(idsOut.contents())[2] == 3500u, "the full ring's last row is not proposed");
 }
 
 void sizingAndStepScratch(MetalBackend &backend) {

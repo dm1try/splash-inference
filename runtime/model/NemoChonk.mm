@@ -36,6 +36,8 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <iomanip>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -2146,9 +2148,11 @@ struct NemoChonk::Impl final {
   MetalBuffer batchGreedyIds, verifyRowMasks, batchLogits;
   MetalBuffer filterRowParams, filterSummaries, filterTgSums, filterCandidates;
 
-  // Built-in 2-bit proxy draft head + 512-token dynamic context ring.
+  // Built-in 2-bit proxy draft head + dynamic context ring of TEXT_PROXY_CTX_ROWS tokens.
   ops::ProxyDraftHead proxyHead;
   MetalBuffer proxyPackPairs, proxySampleDist;
+  const std::optional<DraftList> draftList = DraftList::fromEnvironment(vocabulary);
+  // Whether the token has a row: one of the base rows or, where it has none there, of the ring.
   std::vector<uint8_t> proxyInSub;
   std::array<uint32_t, TEXT_PROXY_CTX_ROWS> proxyCtxToks{};
   std::array<uint8_t, TEXT_PROXY_CTX_ROWS> proxyDirty{};
@@ -2555,6 +2559,8 @@ struct NemoChonk::Impl final {
       dflashDecode.logits = batchLogits;
       dflashSelector.logits = batchLogits;
     }
+    if (draftList && !hasPredictor)
+      throw std::invalid_argument("SPLASH_LAB_DRAFT_LIST is for the built-in draft head, which this start does not use");
     if (hasPredictor) {
       constexpr uint64_t proxyCodeBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u;
       constexpr uint64_t proxyScaleBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 4u;
@@ -2568,6 +2574,11 @@ struct NemoChonk::Impl final {
       proxyInSub.assign(vocabulary, 0u);
       proxyDirtySlots.reserve(TEXT_PROXY_CTX_ROWS);
       initProxyHead();
+      if (draftList) {
+        const DraftListInfo info(draftList->tokens());
+        logLine("Lab · draft list: ", info.changed, " of ", info.rows, " rows differ from the default · hash ", std::hex,
+                std::setw(16), std::setfill('0'), info.hash, std::dec, " · ring ", info.ringRows);
+      }
     }
     filterRowParams = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsFilterRow), "verify filter rows");
     filterSummaries = shared(backend, uint64_t{maxVerifyTotal} * sizeof(TextLogitsSummary), "verify filter summaries");
@@ -2722,6 +2733,10 @@ struct NemoChonk::Impl final {
     CommandGraph initGraph(8);
     text.packProxyRows(initGraph, weights.output, proxyHead, proxyPackPairs, TEXT_PROXY_BASE_ROWS, true, 0u);
     static_cast<void>(backend.submitCommandAsync(initGraph.command()).wait());
+    if (!draftList) return;
+    packDraftList(backend, text, weights.output, proxyHead, proxyPackPairs, draftList->tokens());
+    std::fill(proxyInSub.begin(), proxyInSub.end(), uint8_t{0});
+    for (const uint32_t token : draftList->tokens()) proxyInSub[token] = 1u;
   }
 
   void releaseKvHistory() {
@@ -2777,7 +2792,7 @@ struct NemoChonk::Impl final {
     if (!hasPredictor || tokens.empty()) return;
     if (tokens.size() > TEXT_PROXY_CTX_ROWS) tokens = tokens.last(TEXT_PROXY_CTX_ROWS);
     for (uint32_t tok : tokens) {
-      if (tok < TEXT_PROXY_BASE_ROWS || tok >= vocabulary || proxyInSub[tok]) continue;
+      if (tok >= vocabulary || proxyInSub[tok]) continue;
       const uint32_t slot = proxyCtxCursor;
       proxyCtxCursor = (proxyCtxCursor + 1u) % TEXT_PROXY_CTX_ROWS;
       const uint32_t prev = proxyCtxToks[slot];
@@ -4260,6 +4275,18 @@ void NemoChonk::traceRoutes(bool on) {
 }
 
 const RouteTrace &NemoChonk::routeTrace() const noexcept { return impl_->routeTrace; }
+
+std::optional<DraftListInfo> NemoChonk::draftList() const {
+  if (!impl_->hasPredictor) return {};
+  if (impl_->draftList) return DraftListInfo(impl_->draftList->tokens());
+  std::vector<uint32_t> own(TEXT_PROXY_BASE_ROWS);
+  std::iota(own.begin(), own.end(), 0u);
+  return DraftListInfo(own);
+}
+
+bool NemoChonk::canDraft(uint32_t token) const noexcept {
+  return token < impl_->proxyInSub.size() && impl_->proxyInSub[token];
+}
 
 std::span<const float> NemoChonk::append(std::span<const uint32_t> tokens) {
   auto &lane = impl_->laneAt(0);

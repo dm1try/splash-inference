@@ -177,7 +177,10 @@ struct TextPackCacheParams {
 // plus a 512-token dynamic context ring, rescored exactly against top-64 rows
 // of weights.output for both greedy and lossless sampled MTP drafting.
 #define TEXT_PROXY_BASE_ROWS 32768u
+// A build may set another ring (DRAFT_RING_ROWS in the Makefile), of whole tiles and at most 4096 rows.
+#ifndef TEXT_PROXY_CTX_ROWS
 #define TEXT_PROXY_CTX_ROWS 512u
+#endif
 #define TEXT_PROXY_TOTAL_ROWS (TEXT_PROXY_BASE_ROWS + TEXT_PROXY_CTX_ROWS)
 #define TEXT_PROXY_TILE_ROWS 32u
 #define TEXT_PROXY_TILES (TEXT_PROXY_TOTAL_ROWS / TEXT_PROXY_TILE_ROWS)

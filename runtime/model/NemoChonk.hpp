@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/MetalBackend.hpp"
+#include "model/DraftList.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/LatentExperts.h"
 #include "model/ElasticPool.hpp"
@@ -194,6 +195,10 @@ public:
   [[nodiscard]] uint64_t routeSlotBytes() const noexcept;
   void traceRoutes(bool on);
   [[nodiscard]] const RouteTrace &routeTrace() const noexcept;
+  // The built-in draft head's list; none without one.
+  [[nodiscard]] std::optional<DraftListInfo> draftList() const;
+  // Whether the built-in draft head had a row for the token in the last command.
+  [[nodiscard]] bool canDraft(uint32_t token) const noexcept;
   [[nodiscard]] std::span<const float> append(std::span<const uint32_t> tokens);
   [[nodiscard]] uint32_t length(uint32_t lane = 0) const noexcept;
 
