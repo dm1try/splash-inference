@@ -497,6 +497,67 @@ void ggufExperts(MetalBackend &backend) {
   }
 }
 
+// A whole prompt chunk through experts in planes, which have no INT8 kernels: a workspace with INT8 activations runs
+// them all the same, and a row's bits do not depend on the chunk's length from the batch tile's rows on.
+void ggufRoutedChunk(MetalBackend &backend) {
+  namespace ref = gguf_reference;
+  using namespace splash::ops;
+  constexpr uint32_t rows = 4096, distinct = 4;
+  static_assert(LATENT_EXPERTS % distinct == 0);
+  std::mt19937 rng(4096);
+  const auto matrix = [&](uint32_t outputs, uint32_t inputs) {
+    TextMatrix m{sharedBuffer(backend, uint64_t{outputs} * inputs * 2), outputs, inputs};
+    for (uint64_t i = 0; i < uint64_t{outputs} * inputs; ++i)
+      bits(m.values)[i] = roundBfloat16(float(int(rng() % 255) - 127) / 4096);
+    return m;
+  };
+  const auto experts = [&](uint32_t format, uint32_t outputs, uint32_t inputs) {
+    const auto packed = ref::repack(ref::Fmt(format), ref::makeNative(ref::Fmt(format), distinct * outputs, inputs, rng),
+                                    distinct * outputs, inputs, nullptr);
+    const auto plane = [&](const std::vector<uint8_t> &bytes) {
+      auto buffer = sharedBuffer(backend, bytes.size() * (LATENT_EXPERTS / distinct));
+      for (uint32_t i = 0; i < LATENT_EXPERTS / distinct; ++i)
+        std::memcpy(static_cast<uint8_t *>(buffer.contents()) + i * bytes.size(), bytes.data(), bytes.size());
+      return buffer;
+    };
+    return ExpertMatrix{plane(packed.w0), plane(packed.meta), ExpertEncoding::GgufPlanes,
+                        kQuantFormats[format].plane1_bytes ? plane(packed.w1) : MetalBuffer{}, format};
+  };
+  LatentWeights w;
+  w.gate = matrix(LATENT_EXPERTS, WIDE_WIDTH);
+  w.down = matrix(LATENT_WIDTH, WIDE_WIDTH);
+  w.up = matrix(WIDE_WIDTH, LATENT_WIDTH);
+  w.bias = zeros(backend, LATENT_EXPERTS * 4);
+  w.norm = sharedBuffer(backend, LATENT_WIDTH * 2);
+  std::fill_n(bits(w.norm), LATENT_WIDTH, roundBfloat16(1));
+  w.expand = experts(GGUF_FMT_IQ2S, LATENT_HIDDEN, LATENT_WIDTH);
+  w.contract = experts(GGUF_FMT_IQ3XXS, LATENT_WIDTH, LATENT_HIDDEN);
+  const auto source = sharedBuffer(backend, uint64_t{rows} * WIDE_WIDTH * 2);
+  for (uint32_t i = 0; i < rows * WIDE_WIDTH; ++i) bits(source)[i] = roundBfloat16(float(int(rng() % 31) - 15) / 16);
+  std::vector<uint16_t> whole;
+  for (const bool int8 : {false, true}) {
+    if (int8 && backend.capabilities().gpuClass() < splash::GpuClass::Apple10) continue;
+    HybridText text(backend, rows, 8192, int8);
+    for (const auto &[first, count] : {std::pair{0u, rows}, {0u, rows / 2}, {rows / 2, rows / 2}, {1024u, 128u}}) {
+      std::memcpy(text.shortcut.contents(), bits(source) + size_t{first} * WIDE_WIDTH, size_t{count} * WIDE_WIDTH * 2);
+      std::memset(text.update.contents(), 0, size_t{count} * WIDE_WIDTH * 2);
+      CommandGraph graph;
+      text.routed(graph, w, count, true);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      const uint16_t *got = bits(text.update);
+      if (whole.empty()) {
+        whole.assign(got, got + size_t{count} * WIDE_WIDTH);
+        require(std::ranges::any_of(whole, [](uint16_t v) { return (v & 0x7fff) != 0; }) &&
+                    std::ranges::all_of(whole, [](uint16_t v) { return std::isfinite(widenBfloat16(v)); }),
+                "low-bit routed chunk is empty or not finite");
+      }
+      require(std::equal(got, got + size_t{count} * WIDE_WIDTH, whole.begin() + size_t{first} * WIDE_WIDTH),
+              "low-bit routed rows depend on their chunk at " + std::to_string(count) + " rows");
+    }
+  }
+  std::cout << "gguf routed chunk ok\n";
+}
+
 // Matrices in planes against the CPU reference: each low-bit format alone, and mixes of three and five segments as
 // the joined delta input holds them, at the rows of each tile and past one ops::Linear plan's.
 void planeProjections(MetalBackend &backend) {
@@ -3753,6 +3814,7 @@ int main(int argc, char **argv) {
     }
     groupedExperts(backend);
     ggufExperts(backend);
+    ggufRoutedChunk(backend);
     planeProjections(backend);
     projectionsAndArgmax(backend);
     multiRequestKernels(backend);
